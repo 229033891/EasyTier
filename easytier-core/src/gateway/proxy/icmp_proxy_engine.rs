@@ -2,7 +2,7 @@ use std::{
     net::Ipv4Addr,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU16, Ordering},
     },
     time::Duration,
 };
@@ -35,15 +35,19 @@ pub enum IcmpProxyAction {
     SendToPeer(Vec<ZCPacket>),
 }
 
+/// Lookup key on the wire side: the **rewritten** echo identifier we sent to
+/// the Internet (B3 scheme A). Original peer idents may collide across peers;
+/// outbound idents are unique while the NAT entry lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct IcmpNatKey {
-    real_destination: Ipv4Addr,
-    identifier: u16,
-    sequence: u16,
+    outbound_ident: u16,
 }
 
 #[derive(Debug)]
 struct IcmpNatEntry {
+    original_ident: u16,
+    sequence: u16,
+    real_destination: Ipv4Addr,
     source_peer_id: u32,
     local_peer_id: u32,
     source_ip: Ipv4Addr,
@@ -58,10 +62,8 @@ pub struct IcmpProxyEngine {
     cidr_table: Arc<ProxyCidrTable>,
     nat_table: DashMap<IcmpNatKey, IcmpNatEntry>,
     reassembler: IpReassembler,
-    /// Cross-peer NAT key collisions (B3). `warn!` at most once per 60s;
-    /// intervening hits stay at `debug!` to avoid log DoS under dual-peer echo.
-    nat_collision_count: AtomicU64,
-    nat_collision_last_warn_ms: AtomicU64,
+    /// Monotonic allocator for outbound echo identifiers (wraps freely).
+    next_outbound_ident: AtomicU16,
 }
 
 impl IcmpProxyEngine {
@@ -70,26 +72,23 @@ impl IcmpProxyEngine {
             cidr_table,
             nat_table: DashMap::new(),
             reassembler: IpReassembler::new(fragment_timeout),
-            nat_collision_count: AtomicU64::new(0),
-            nat_collision_last_warn_ms: AtomicU64::new(0),
+            // Start away from 0: some stacks treat ident 0 as "unset".
+            next_outbound_ident: AtomicU16::new(1),
         }
     }
 
-    fn should_warn_nat_collision(&self) -> bool {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        const INTERVAL_MS: u64 = 60_000;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let prev = self.nat_collision_last_warn_ms.load(Ordering::Relaxed);
-        if now.saturating_sub(prev) >= INTERVAL_MS {
-            self.nat_collision_last_warn_ms
-                .store(now, Ordering::Relaxed);
-            true
-        } else {
-            false
+    /// Reserve a free outbound ident and insert `entry`. Returns the ident, or
+    /// `None` if the table is saturated (every u16 currently in use).
+    fn insert_with_outbound_ident(&self, entry: IcmpNatEntry) -> Option<u16> {
+        for _ in 0..=u16::MAX {
+            let outbound_ident = self.next_outbound_ident.fetch_add(1, Ordering::Relaxed);
+            let key = IcmpNatKey { outbound_ident };
+            if let dashmap::mapref::entry::Entry::Vacant(vacant) = self.nat_table.entry(key) {
+                vacant.insert(entry);
+                return Some(outbound_ident);
+            }
         }
+        None
     }
 
     pub fn handle_peer_packet(
@@ -161,86 +160,87 @@ impl IcmpProxyEngine {
         }
 
         let real_destination = real_destination.unwrap_or(mapped_destination);
-        let key = IcmpNatKey {
-            real_destination,
-            identifier: request.echo_ident(),
-            sequence: request.echo_seq_no(),
-        };
+        let original_ident = request.echo_ident();
+        let sequence = request.echo_seq_no();
         let source_peer_id = header.from_peer_id.get();
         let local_peer_id = header.to_peer_id.get();
         let source_ip = ipv4.src_addr();
-        // B3 observability: key has no source; refuse silent overwrite by another peer.
-        // Same-source refresh is allowed. Full demux still needs ident rewrite / src NAT.
-        match self.nat_table.entry(key) {
-            dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
-                if occupied.get().source_peer_id != source_peer_id {
-                    let n = self.nat_collision_count.fetch_add(1, Ordering::Relaxed) + 1;
-                    if self.should_warn_nat_collision() {
-                        tracing::warn!(
-                            ?key,
-                            existing_peer = occupied.get().source_peer_id,
-                            new_peer = source_peer_id,
-                            collision_count = n,
-                            "icmp nat key collision; keeping first entry"
-                        );
-                    } else {
-                        tracing::debug!(
-                            ?key,
-                            existing_peer = occupied.get().source_peer_id,
-                            new_peer = source_peer_id,
-                            collision_count = n,
-                            "icmp nat key collision; keeping first entry"
-                        );
-                    }
-                    return IcmpProxyAction::Pass;
-                }
-                occupied.get_mut().local_peer_id = local_peer_id;
-                occupied.get_mut().source_ip = source_ip;
-                occupied.get_mut().mapped_destination = mapped_destination;
-                occupied.get_mut().started_at = Instant::now();
-            }
-            dashmap::mapref::entry::Entry::Vacant(vacant) => {
-                vacant.insert(IcmpNatEntry {
-                    source_peer_id,
-                    local_peer_id,
-                    source_ip,
-                    mapped_destination,
-                    started_at: Instant::now(),
-                });
-            }
+
+        // B3 scheme A: rewrite echo ident to a node-local unique value so two
+        // peers sharing (dest, original_ident, seq) demux on the reply path.
+        let mut icmp_buf = request.as_ref().to_vec();
+        let Some(outbound_ident) = self.insert_with_outbound_ident(IcmpNatEntry {
+            original_ident,
+            sequence,
+            real_destination,
+            source_peer_id,
+            local_peer_id,
+            source_ip,
+            mapped_destination,
+            started_at: Instant::now(),
+        }) else {
+            tracing::warn!(
+                %real_destination,
+                original_ident,
+                sequence,
+                source_peer_id,
+                "icmp nat table full; dropping echo request"
+            );
+            return IcmpProxyAction::Pass;
+        };
+        {
+            let mut icmp = Icmpv4Packet::new_unchecked(&mut icmp_buf);
+            icmp.set_echo_ident(outbound_ident);
+            icmp.fill_checksum();
         }
 
         IcmpProxyAction::SendToSocket {
             destination: real_destination,
-            packet: request.as_ref().to_vec(),
+            packet: icmp_buf,
         }
     }
 
     pub fn handle_socket_response(&self, peer_ip: Ipv4Addr, packet: &mut [u8]) -> Vec<ZCPacket> {
-        let Ok(ipv4) = Ipv4Packet::new_checked(&*packet) else {
-            return Vec::new();
+        let (header_len, ip_id, outbound_ident, reply_seq) = {
+            let Ok(ipv4) = Ipv4Packet::new_checked(&*packet) else {
+                return Vec::new();
+            };
+            let header_len = usize::from(ipv4.header_len());
+            if header_len < IPV4_HEADER_LEN || ipv4.payload().len() < ICMP_ECHO_HEADER_LEN {
+                return Vec::new();
+            }
+            let reply = Icmpv4Packet::new_unchecked(ipv4.payload());
+            if reply.msg_type() != Icmpv4Message::EchoReply {
+                return Vec::new();
+            }
+            (
+                header_len,
+                ipv4.ident(),
+                reply.echo_ident(),
+                reply.echo_seq_no(),
+            )
         };
-        if usize::from(ipv4.header_len()) < IPV4_HEADER_LEN
-            || ipv4.payload().len() < ICMP_ECHO_HEADER_LEN
-        {
-            return Vec::new();
-        }
-        let reply = Icmpv4Packet::new_unchecked(ipv4.payload());
-        if reply.msg_type() != Icmpv4Message::EchoReply {
-            return Vec::new();
-        }
-        let key = IcmpNatKey {
-            real_destination: peer_ip,
-            identifier: reply.echo_ident(),
-            sequence: reply.echo_seq_no(),
-        };
+        let key = IcmpNatKey { outbound_ident };
         let Some((_, entry)) = self.nat_table.remove(&key) else {
             return Vec::new();
         };
-        let Some(payload_len) = packet.len().checked_sub(ipv4.header_len() as usize) else {
+        // Sequence / destination guard against a forged reply that only guesses
+        // a live outbound ident; put the entry back so the real reply can win.
+        if entry.sequence != reply_seq || entry.real_destination != peer_ip {
+            self.nat_table.insert(key, entry);
+            return Vec::new();
+        }
+
+        // Restore the peer-visible identifier before composing fragments.
+        {
+            let mut icmp = Icmpv4Packet::new_unchecked(&mut packet[header_len..]);
+            icmp.set_echo_ident(entry.original_ident);
+            icmp.fill_checksum();
+        }
+
+        let Some(payload_len) = packet.len().checked_sub(header_len) else {
             return Vec::new();
         };
-        let ip_id = ipv4.ident();
         let mut responses = Vec::new();
         let _ = compose_ipv4_packet(
             ComposeIpv4PacketArgs {
@@ -426,22 +426,24 @@ mod tests {
     }
 
     #[test]
-    fn icmp_nat_rejects_cross_peer_key_collision() {
+    fn icmp_nat_rewrites_ident_so_two_peers_demux_replies() {
         let engine = engine(Some(ProxyCidrRule {
             cidr: "127.0.0.0/24".parse().unwrap(),
             mapped_cidr: Some("10.10.10.0/24".parse().unwrap()),
         }));
+        let ctx = IcmpProxyContext {
+            virtual_ipv4: Some("10.0.0.1".parse().unwrap()),
+            ..Default::default()
+        };
         let first = echo_request("10.0.0.2".parse().unwrap(), "10.10.10.42".parse().unwrap());
-        assert!(matches!(
-            engine.handle_peer_packet(
-                &first,
-                IcmpProxyContext {
-                    virtual_ipv4: Some("10.0.0.1".parse().unwrap()),
-                    ..Default::default()
-                }
-            ),
-            IcmpProxyAction::SendToSocket { .. }
-        ));
+        let IcmpProxyAction::SendToSocket {
+            destination,
+            packet: first_req,
+        } = engine.handle_peer_packet(&first, ctx)
+        else {
+            panic!("expected first socket request");
+        };
+        assert_eq!(destination, "127.0.0.42".parse::<Ipv4Addr>().unwrap());
 
         let mut second = echo_request("10.0.0.3".parse().unwrap(), "10.10.10.42".parse().unwrap());
         second
@@ -449,26 +451,55 @@ mod tests {
             .unwrap()
             .from_peer_id
             .set(303);
-        assert!(matches!(
-            engine.handle_peer_packet(
-                &second,
-                IcmpProxyContext {
-                    virtual_ipv4: Some("10.0.0.1".parse().unwrap()),
-                    ..Default::default()
-                }
-            ),
-            IcmpProxyAction::Pass
-        ));
-        let entry = engine
-            .nat_table
-            .get(&IcmpNatKey {
-                real_destination: "127.0.0.42".parse().unwrap(),
-                identifier: 7,
-                sequence: 11,
-            })
-            .unwrap();
-        assert_eq!(entry.source_peer_id, 101);
-        assert_eq!(entry.source_ip, "10.0.0.2".parse::<Ipv4Addr>().unwrap());
+        let IcmpProxyAction::SendToSocket {
+            packet: second_req, ..
+        } = engine.handle_peer_packet(&second, ctx)
+        else {
+            panic!("expected second socket request");
+        };
+
+        let first_out = Icmpv4Packet::new_checked(&first_req).unwrap().echo_ident();
+        let second_out = Icmpv4Packet::new_checked(&second_req).unwrap().echo_ident();
+        assert_ne!(
+            first_out, second_out,
+            "same original ident+seq must get distinct outbound idents"
+        );
+        assert_ne!(first_out, 7);
+        assert_ne!(second_out, 7);
+        assert_eq!(engine.nat_table.len(), 2);
+
+        // Reply for the second peer first — must not steal the first entry.
+        let mut response = echo_request(destination, "10.0.0.1".parse().unwrap())
+            .payload()
+            .to_vec();
+        {
+            let mut ipv4 = Ipv4Packet::new_unchecked(&mut response);
+            let mut reply = Icmpv4Packet::new_unchecked(ipv4.payload_mut());
+            reply.set_msg_type(Icmpv4Message::EchoReply);
+            reply.set_echo_ident(second_out);
+            reply.set_echo_seq_no(11);
+            reply.fill_checksum();
+            ipv4.set_src_addr(destination);
+            ipv4.fill_checksum();
+        }
+        let replies = engine.handle_socket_response(destination, &mut response);
+        let [reply] = replies.as_slice() else {
+            panic!("expected one reply for second peer");
+        };
+        assert_eq!(reply.peer_manager_header().unwrap().to_peer_id.get(), 303);
+        let ipv4 = Ipv4Packet::new_checked(reply.payload()).unwrap();
+        assert_eq!(ipv4.dst_addr(), "10.0.0.3".parse::<Ipv4Addr>().unwrap());
+        assert_eq!(
+            Icmpv4Packet::new_checked(ipv4.payload())
+                .unwrap()
+                .echo_ident(),
+            7,
+            "peer must see original ident restored"
+        );
+        assert_eq!(engine.nat_table.len(), 1);
+        assert!(engine.nat_table.contains_key(&IcmpNatKey {
+            outbound_ident: first_out
+        }));
     }
 
     #[test]
@@ -544,6 +575,8 @@ mod tests {
         assert_eq!(destination, "127.0.0.42".parse::<Ipv4Addr>().unwrap());
         let request = Icmpv4Packet::new_checked(&request).unwrap();
         assert_eq!(request.data(), b"ping");
+        let outbound_ident = request.echo_ident();
+        assert_ne!(outbound_ident, 7, "outbound ident must be rewritten");
 
         let mut response = echo_request(destination, "10.0.0.1".parse().unwrap())
             .payload()
@@ -552,6 +585,8 @@ mod tests {
             let mut ipv4 = Ipv4Packet::new_unchecked(&mut response);
             let mut reply = Icmpv4Packet::new_unchecked(ipv4.payload_mut());
             reply.set_msg_type(Icmpv4Message::EchoReply);
+            reply.set_echo_ident(outbound_ident);
+            reply.set_echo_seq_no(11);
             reply.fill_checksum();
             ipv4.set_src_addr(destination);
             ipv4.fill_checksum();
@@ -567,6 +602,12 @@ mod tests {
         let ipv4 = Ipv4Packet::new_checked(reply.payload()).unwrap();
         assert_eq!(ipv4.src_addr(), "10.10.10.42".parse::<Ipv4Addr>().unwrap());
         assert_eq!(ipv4.dst_addr(), "10.0.0.2".parse::<Ipv4Addr>().unwrap());
+        assert_eq!(
+            Icmpv4Packet::new_checked(ipv4.payload())
+                .unwrap()
+                .echo_ident(),
+            7
+        );
     }
 
     #[test]
@@ -577,22 +618,21 @@ mod tests {
         }));
         let destination = "127.0.0.42".parse().unwrap();
         let request = echo_request("10.0.0.2".parse().unwrap(), "10.10.10.42".parse().unwrap());
-        assert!(matches!(
-            engine.handle_peer_packet(
-                &request,
-                IcmpProxyContext {
-                    virtual_ipv4: Some("10.0.0.1".parse().unwrap()),
-                    ..Default::default()
-                },
-            ),
-            IcmpProxyAction::SendToSocket { .. }
-        ));
-
-        let key = IcmpNatKey {
-            real_destination: destination,
-            identifier: 7,
-            sequence: 11,
+        let IcmpProxyAction::SendToSocket {
+            packet: outbound, ..
+        } = engine.handle_peer_packet(
+            &request,
+            IcmpProxyContext {
+                virtual_ipv4: Some("10.0.0.1".parse().unwrap()),
+                ..Default::default()
+            },
+        )
+        else {
+            panic!("expected socket request");
         };
+        let outbound_ident = Icmpv4Packet::new_checked(&outbound).unwrap().echo_ident();
+        let key = IcmpNatKey { outbound_ident };
+
         let mut response = echo_request(destination, "10.0.0.1".parse().unwrap())
             .payload()
             .to_vec();
@@ -602,7 +642,7 @@ mod tests {
             let mut reply = Icmpv4Packet::new_unchecked(ipv4.payload_mut());
             reply.set_msg_type(Icmpv4Message::EchoReply);
             reply.set_msg_code(0);
-            reply.set_echo_ident(7);
+            reply.set_echo_ident(outbound_ident);
             reply.set_echo_seq_no(11);
         }
 
@@ -653,21 +693,24 @@ mod tests {
             "10.10.10.42".parse().unwrap(),
             &[0; 2400],
         );
-        assert!(matches!(
-            engine.handle_peer_packet(
-                &packet,
-                IcmpProxyContext {
-                    virtual_ipv4: Some("10.0.0.1".parse().unwrap()),
-                    ..Default::default()
-                },
-            ),
-            IcmpProxyAction::SendToSocket { .. }
-        ));
-        assert!(engine.nat_table.contains_key(&IcmpNatKey {
-            real_destination: destination,
-            identifier: 7,
-            sequence: 11,
-        }));
+        let IcmpProxyAction::SendToSocket {
+            packet: outbound, ..
+        } = engine.handle_peer_packet(
+            &packet,
+            IcmpProxyContext {
+                virtual_ipv4: Some("10.0.0.1".parse().unwrap()),
+                ..Default::default()
+            },
+        )
+        else {
+            panic!("expected socket request");
+        };
+        let outbound_ident = Icmpv4Packet::new_checked(&outbound).unwrap().echo_ident();
+        assert!(
+            engine
+                .nat_table
+                .contains_key(&IcmpNatKey { outbound_ident })
+        );
 
         let mut response =
             echo_request_with_payload(destination, "10.0.0.1".parse().unwrap(), &[0; 2400])
@@ -677,6 +720,8 @@ mod tests {
             let mut ipv4 = Ipv4Packet::new_unchecked(&mut response);
             let mut reply = Icmpv4Packet::new_unchecked(ipv4.payload_mut());
             reply.set_msg_type(Icmpv4Message::EchoReply);
+            reply.set_echo_ident(outbound_ident);
+            reply.set_echo_seq_no(11);
             reply.fill_checksum();
             ipv4.set_src_addr(destination);
             // Raw sockets may return a buffer with bytes beyond the IPv4 total
@@ -689,7 +734,7 @@ mod tests {
         let ipv4 = Ipv4Packet::new_checked(&response).unwrap();
         let echo_reply = Icmpv4Packet::new_checked(ipv4.payload()).unwrap();
         assert_eq!(echo_reply.msg_type(), Icmpv4Message::EchoReply);
-        assert_eq!(echo_reply.echo_ident(), 7);
+        assert_eq!(echo_reply.echo_ident(), outbound_ident);
         assert_eq!(echo_reply.echo_seq_no(), 11);
 
         let replies = engine.handle_socket_response(destination, &mut response);
@@ -700,5 +745,12 @@ mod tests {
                 && header.to_peer_id.get() == 101
                 && header.is_no_proxy()
         }));
+        let restored = Ipv4Packet::new_checked(replies[0].payload()).unwrap();
+        assert_eq!(
+            Icmpv4Packet::new_checked(restored.payload())
+                .unwrap()
+                .echo_ident(),
+            7
+        );
     }
 }
