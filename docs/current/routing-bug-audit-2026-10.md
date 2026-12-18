@@ -20,7 +20,7 @@
 |---|---|---|---|---|
 | **B1** | 🔴 高 | OSPF | ✅ 已修 | 修复前：地址/出口归属的决胜**只看跳数、从不看代价** ⇒ 便宜的出口可能输给贵的；平局时归属由 `DashMap` 迭代顺序决定（跨节点不一致） |
 | **B2** | 🔴 高 | OSPF | 🟡 部分修 | **peer 进程重启后，其邻居会拒绝该 peer 的 OSPF 更新**。**已修：不再中止整批**（第三方路由恢复）；**未修：该 peer 自己那条仍冻结 61 分钟**；真·冒用仍会中止整批（安全边界保留） |
-| **B3** | 🟠 中 | 数据面 | ⏸ 待设计 | ICMP 代理的 NAT key **不含源** → 共享出口上回包被别的 peer 抢走（兼：可被有意劫持）。**注：原写的修法「key 加字段」不可行，见该条** |
+| **B3** | 🟠 中 | 数据面 | ✅ 已修 | ICMP 代理 NAT：出口改写 echo `identifier`（方案 A），回包按改写 ident 查表再还原；两 peer 同 dest/ident/seq 可并存。单测 `icmp_nat_rewrites_ident_so_two_peers_demux_replies` |
 | **B4** | 🟠 中 | 数据面 | ⏸ 待决 | `enable_exit_node` **没被当许可门** → 只配了子网代理的节点会替别人出网 |
 | **B5** | 🟠 中 | OSPF | ✅ 已修 | 并发重建时 `peer_infos` / `next_hop_alt_map` 缺 version 守卫 → 旧版本数据覆盖新版本 |
 | **B6** | 🟠 中 | OSPF | ✅ 已修 | `get_next_hops()` 绕过 `suppressed_peer_ids` → 被抑制的 peer 仍能通过备用跳被选中 |
@@ -179,58 +179,21 @@ old_peer.peer_id > peer_id_and_version.peer_id             // 最后才用 peer_
 
 ---
 
-### B3 🟠 — ICMP 代理的 NAT key 不含源，同出口的 peer 会互抢回包
+### B3 ✅ 已修 — ICMP 代理 NAT：出口改写 echo identifier（方案 A）
 
-**位置**：`easytier-core/src/gateway/proxy/icmp_proxy_engine.rs:31-36`（key 定义）、`:128-142`（写表）、`:163-170`（查表并 `remove`）
+**位置**：`easytier-core/src/gateway/proxy/icmp_proxy_engine.rs`（`IcmpNatKey { outbound_ident }`、`insert_with_outbound_ident`、回包还原 `original_ident`）
 
-```rust
-struct IcmpNatKey {
-    real_destination: Ipv4Addr,
-    identifier: u16,
-    sequence: u16,
-}          // ← 没有 source_peer_id / source_ip
-```
+**原缺陷**：NAT key 为 `{real_destination, identifier, sequence}`、不含源 → 两 peer 共用出口且同 dest/ident/seq 时互抢回包（兼可劫持）。往 key 加 `source_peer_id` **不可行**（Echo Reply 不带回发起方）。
 
-但 value 里**存了** `source_peer_id` / `source_ip`（`:40-44`）—— 源信息本来就在，只是没进 key。
+**落地（方案 A）**：
 
-**关键佐证：这是同族三个引擎里唯一的异类。**
+1. 出站：为每条 Echo Request 分配节点内唯一 `outbound_ident`，改写 ICMP ident 并重算 checksum，表项以 `outbound_ident` 为 key，value 存 `original_ident` / seq / peer / VIP 等；
+2. 回包：按 reply ident 查表；校验 `sequence` 与 `real_destination`，不匹配则插回表项；还原 `original_ident` 后再组包发给源 peer；
+3. 表满（65536 并发）时丢弃新请求并 warn。
 
-| 引擎 | NAT key | 含源？ |
-|---|---|---|
-| `icmp_proxy_engine.rs:32` | `{real_destination, identifier, sequence}` | ❌ |
-| `udp_proxy_engine.rs:26` | `{src_socket, dst_socket}` | ✅ |
-| `tcp_proxy_engine.rs:58` | `{src, mapped_dst}` | ✅ |
+**回归**：`icmp_nat_rewrites_ident_so_two_peers_demux_replies`、`mapped_request_and_socket_reply_round_trip`。
 
-**触发条件**：两个 peer 共用同一个出口节点，向**同一真实目的**发 ICMP Echo，且 **identifier + sequence 相同**。这不是罕见巧合 —— `golang.org/x/net/icmp` 默认 `ID: 0`；很多自研 raw-socket ping 也用固定 ident；即便 ident 随机（iputils ping 取随机 16-bit），两个 peer 各 1/65536 概率撞上后，因为双方 **seq 从 0 同步递增**，碰撞是**粘性**的 —— 之后每一次 ping 都互相覆盖。
-
-**后果**：后到的请求覆盖先到者的 NAT 条目。回包到达时 `nat_table.remove(key)` 取到的永远是**最后写入者**：
-
-- 先到的 peer 的 Echo Reply 被交给**另一个 peer**（其 IP 栈按 ident+seq 匹配，会当成自己的应答接受，payload 却是对方的）
-- 被抢走那一份在引擎里 `remove` 返回 `None` → `return Vec::new()` → **直接丢弃**
-- ⇒ **先到的 peer 永久 ping 不通**（超时），且**无日志无计数**
-
-**兼安全性问题**：key 不含源 ⇒ 一个 peer 可以**故意**用受害者的 ident+seq 发包，抢走受害者的 ICMP 回包。
-
-**⚠️ 本轮复核：原写的修法「把 `source_peer_id` 加进 key」**不可行**——回包路径根本拿不到源。**
-
-`handle_socket_response(peer_ip, packet)` 收到的是 socket 读到的完整 IPv4 包。ICMP Echo Reply **不回显源地址**（源是我们发给 Internet 的那个 NAT 地址），所以：
-
-- `peer_ip` 是**回包的源**（Internet 主机），不是发起方；
-- 发起方信息只在 NAT 表的 value 里（`source_peer_id` / `source_ip`），而查表用的是 `(real_destination, identifier, sequence)`；
-- 且**所有 peer 的 ICMP 请求共用同一个 socket**（`icmp_proxy_service.rs:216-225` 每次 `socket.send(...)` 用同一把锁取出的 socket），所以回包的目标地址也无法区分发起方。
-
-⇒ 往 key 里加字段只能**避免覆盖**（写入时不再静默覆盖别人的条目），但**回包仍然无法消歧**（`(D, I, S)` 命中多条时依然只能取一条）。
-
-**可行的修法（需设计，本轮未做）**，二选一：
-
-| 方案 | 做法 | 代价 |
-|---|---|---|
-| **A. 改写 identifier** | 出口节点为每个 ICMP flow 分配本节点唯一的 `ident`（改写后发往 Internet），回包时按改写后的 `ident` 精确查表，再把 `ident` 还原成原值发给 peer | 需重算 ICMP checksum；`u16` 空间（65536 个并发 flow）要处理绕回；部分场景对 ident 敏感 |
-| **B. 源地址 NAT** | 给每个源 peer 分配**不同的本地源 IP**，回包的目标 IP 即 NAT 源地址，可据此反查发起方 | 需要 socket 运行时支持按源地址发送；改动面比 A 大，但语义最干净（与 UDP/TCP 的 key 对齐） |
-
-**即便不选 A/B，也应先做的一步**：把 `nat_table.insert` 的**静默覆盖**改成"冲突时不覆盖并记 warn"——这不解决串台，但至少不再无声吞掉别人的回包，且让问题可观测。
-
-**置信度**：确认（代码事实）；触发概率很可能。**修法需设计评审**，故本轮未动。
+**未选方案 B**（每 peer 不同源 IP）：改动面更大；A 已足够消歧。
 
 ---
 
@@ -1165,12 +1128,10 @@ let raw = peers.peer_edge_cost(peer_id).await.unwrap_or(i32::MAX);
 | 序 | 条目 | 理由 |
 |---|---|---|
 | 1 | **B17** | 结构性缺口，先把"出口是按配置优先级选的、不是按到目标的距离选的"在文档/UI 上说清楚；协议扩展（让出口上报"到网外目标的代价"）需设计评审。**B18 只修好了"到出口 peer 的路径代价"这一层，修不了 B17** |
-| 2 | **B3** | 同出口可用性 + 安全面。**修法需先设计**（改写 identifier / 源地址 NAT，见 §1e 与 B3 条目），不能只加 key 字段 |
-| 3 | **B2**（剩余） | 完整修复 = 识别"这是**同一节点的重启**"⇒ 清掉本地旧记录、接受新的 route id + version（强制重学习）。**判据必须与会话绑定** —— `RoutePeerInfo` 里的 `noise_static_pubkey` / `inst_id` 都是**自声明**的（明文广播），冒用者能抄；可信来源是 peer_rpc 会话层的远端 Noise 静态公钥，而 `SyncRouteSession` 没有这个字段 ⇒ 跨层改动 |
-| 4 | **B4** | 涉及语义变更，需先与 `unified-routing-design.md §4.2` 的"网关模式"口径对齐，再同步 `traffic-steering.md:54/156/222` |
-| 5 | **B10**（剩余） | conn 选择侧的"未测量"建模要与 hole-punch 的 `unverified_hole_punch`（**protobuf 字段**）解耦，语义改名要动协议 |
-| 7 | **B12** | **先定"发布端死区"的契约**再改：死区是"防抖"（宜大），`within_switch_band` 是"切换"（宜小），两者本不该同公式（见 B12 条目） |
-| 8 | **B15 / B16** | 需先定「latency_first 是端到端意图还是逐跳策略」这个语义，再改；改前建议先在状态面暴露"实际用了哪张表" |
+| 2 | **B2**（剩余） | 完整修复 = 识别"这是**同一节点的重启**"⇒ 清掉本地旧记录、接受新的 route id + version（强制重学习）。**判据必须与会话绑定** —— `RoutePeerInfo` 里的 `noise_static_pubkey` / `inst_id` 都是**自声明**的（明文广播），冒用者能抄；可信来源是 peer_rpc 会话层的远端 Noise 静态公钥，而 `SyncRouteSession` 没有这个字段 ⇒ 跨层改动 |
+| 3 | **B10**（剩余） | conn 选择侧的"未测量"建模要与 hole-punch 的 `unverified_hole_punch`（**protobuf 字段**）解耦，语义改名要动协议 |
+| 4 | **B12** | **先定"发布端死区"的契约**再改：死区是"防抖"（宜大），`within_switch_band` 是"切换"（宜小），两者本不该同公式（见 B12 条目） |
+| 5 | **B15 / B16** | 需先定「latency_first 是端到端意图还是逐跳策略」这个语义，再改；改前建议先在状态面暴露"实际用了哪张表" |
 | — | S2–S5 | 先补端到端复现再决定 |
 
 **交互提示 1**：B9 与 B11 有放大关系 —— B11 让发布防抖失效后，B9 的 +40 台阶每次都原样上报，SPF 被反复触发。因此 **B11 应在 B9 之前或同时修**。**本轮两者都已修**（B11 先、B9 后）。
@@ -1189,7 +1150,7 @@ let raw = peers.peer_edge_cost(peer_id).await.unwrap_or(i32::MAX);
 |---|---|
 | B1 | `peer_ospf_route.rs` → `is_new_peer_better`（本轮改为成本感知字典序）；修复前的判据见 §1 的「原判据」代码块 |
 | B2 | `peer_ospf_route.rs` → `check_duplicate_peer_id`（本轮改为 `Result<bool, Error>`）、`update_peer_infos`（本轮在 `Ok(false)` 时跳过该条而非中止整批）、`clear_expired_peer`（61 分钟 / 90 秒清理窗口）、`PeerRouteServiceImpl::new`（`my_peer_route_id: rand::random()`）、`update_my_peer_info`（`new_version = old.version + 1`，新进程从 1 开始） |
-| B3 | `icmp_proxy_engine.rs` → `IcmpNatKey` vs `udp_proxy_engine.rs` → `UdpNatKey` vs `tcp_proxy_engine.rs` 的 key；**回包拿不到源**：`icmp_proxy_service.rs` → 收包循环（socket 只给源地址）+ `handle_peer_packet`（所有 peer 共用同一 socket） |
+| B3 | `icmp_proxy_engine.rs` → `IcmpNatKey { outbound_ident }`、`insert_with_outbound_ident`、`handle_socket_response` 还原 `original_ident`；回归 `icmp_nat_rewrites_ident_so_two_peers_demux_replies` |
 | B4 | `icmp_proxy_engine.rs` → `handle_peer_packet` 的总闸与逐包判断；对照 `docs/current/traffic-steering.md` |
 | B5 | `peer_ospf_route.rs` → `build_from_snapshot_with_unusable` 里的 `peer_infos` 写入（本轮加了 inst_id + version 两段守卫）、`gen_next_hop_map_with_least_cost` 里的 `next_hop_alt_map.remove_if`（本轮由无条件 `remove` 改来）；对照 `update_my_peer_info`（peer 自己递增 version） |
 | B6 | `peer_ospf_route.rs` → `get_next_hop`（查抑制）vs `get_next_hops`（本轮已在备用跳处补上同样的过滤） |

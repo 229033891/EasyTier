@@ -22,7 +22,7 @@
 | LAN L1+L2+L0 | **方向正确**；两处结构性漂移必须先改方案 | **否（须按 §2 修正后）** | 修正接入点后施工 |
 | LAN L4/L3 | 合理；本波不做 L3 | L4 可跟；L3 延后 | Wave 1b / 3 |
 | B3 冲突不覆盖+warn | **合理**（可观测小步） | 是 | Track A |
-| B3 完整 A/B | 合理但未选型 | **否** | Track C，本波不做 |
+| B3 完整 A/B | 合理；已选 **A（ident 改写）** 并落地 | 是（后续波） | **已做**（见 §7 / routing-bug-audit B3） |
 | B4 许可门 | **合理**；Current 已承诺，代码未兑现 | 是（对齐文档） | Track A |
 | B17 文档/UI | **合理** | 是 | Track A |
 | B2/B10/B15/B16/B17 协议 | 需设计 | **否** | Track C |
@@ -54,10 +54,10 @@
 | ID | 内容 | 验收 |
 |---|---|---|
 | A1 | B17：`traffic-steering.md` + GUI/CLI help 明确「出口代价=到网关 peer，不含出口→公网目标」 | 文案可检索；无「按到目标距离选出口」歧义 |
-| A2 | B3：ICMP NAT 同 key 异源不覆盖 + warn；同源可刷新 | 单测：异源冲突保留首条；同源刷新；不发无 NAT 的 socket |
+| A2 | B3：ICMP NAT 出口改写 echo ident（方案 A）+ 回包还原 | 单测：两 peer 同 dest/ident/seq 回包各归各位 |
 | A3 | B4：三引擎 `is_exit_node` 分支要求 `enable_exit_node`（`no_tun` 本机路径豁免） | 单测：有 cidr 无 exit 标志 → Pass；开标志 → 仍代理 |
 
-**本波不做**：B3 ident 改写 / 源 IP NAT；B2 全修；B17 协议。
+**本波不做**：B3 方案 B（源 IP NAT）；B2 全修；B17 协议。
 
 ### Track B — LAN 核心（约 4–6 人日）
 
@@ -160,9 +160,9 @@ fn needs_underlay_excludes(
 
 ### A2 B3
 
-文件：`icmp_proxy_engine.rs` `handle_peer_packet` NAT insert。  
-- `entry` API：occupied 且 `source_peer_id` 不同 → warn，**不**覆盖，**不** `SendToSocket`。  
-- 同源 → 刷新 `started_at`（可选）并继续发送。
+文件：`icmp_proxy_engine.rs`。  
+- 出站：分配唯一 `outbound_ident`，改写 Echo Request ident + checksum；NAT key = `outbound_ident`。  
+- 回包：按 reply ident 查表，校验 seq/`real_destination`，还原 `original_ident` 后发给源 peer。
 
 ### A3 B4
 
@@ -188,7 +188,7 @@ changelog：行为变严，与 Current `traffic-steering.md` 对齐。
 
 ## 5. 明确不做（本波）
 
-- B2 会话绑定全修、B3 ident/源 NAT、B10 proto、B15/B16、B17 协议扩展、LAN L3  
+- B2 会话绑定全修、B10 proto、B15/B16、B17 协议扩展、LAN L3、B3 方案 B（源 IP NAT）  
 - 两端同前缀 LAN 自动仲裁（继续 known limitation + mapped CIDR）
 
 ---
@@ -196,7 +196,7 @@ changelog：行为变严，与 Current `traffic-steering.md` 对齐。
 ## 6. 验收勾选（施工中勾）
 
 - [x] A1 B17 文档/i18n  
-- [x] A2 B3 冲突 warn + 单测  
+- [x] A2 B3 ident 改写消歧 + 单测  
 - [x] A3 B4 三引擎许可门 + 单测  
 - [x] L0 managed IPv4 过滤（含 IPv4 skip `debug!` 对称 IPv6）  
 - [x] L1 prune 模块 + monitor 接入 + local_nets（启动先采 + set 变化 wake + Arc 快路径）  
@@ -225,9 +225,9 @@ changelog：行为变严，与 Current `traffic-steering.md` 对齐。
 - **尚未做现网 `/22` 冒烟**；发版说明应写「待现网确认 / 建议在复现拓扑验证」，**不要**写「2026-11-04 事故已永久关闭」。
 - 临时运维缓解仍有效：对端物理 IP 加 `/32` 指向物理网关，或勿下发覆盖本机 LAN 的过宽 proxy CIDR。
 
-**可观测小步（B3）**
+**B3 ICMP NAT 消歧**
 
-- ICMP NAT 异源同 key 冲突时不再静默覆盖；60s 窗内至多一条 warn、其余 debug，拒绝后者；完整消歧（改写 ident / 源 NAT）未做。
+- 已落地方案 A：出口改写 echo `identifier`，回包按改写 ident 查表并还原；两 peer 同 dest/ident/seq 可并存（`icmp_proxy_engine` + 单测）。源 IP NAT（方案 B）不做。
 
 ---
 
@@ -240,3 +240,4 @@ changelog：行为变严，与 Current `traffic-steering.md` 对齐。
 - 2026-11-07：复核 P0–P2 修复——L1 启动先采 + set 变化 wake + monitor Arc 快路径；`prefix<8` 跳过；`Option<&[Ipv4Cidr]>`；入口级 `spawn_blocking`（底层同步枚举，保 netns）；ICMP/宽掩码限频；L2 谓词单测；manual 全删/部分剪分文案；IPv4 skip debug；文档标明仅桌面。
 - 2026-11-07：提交建议拆开：`feat(gateway)` L1/L2、`feat(connectivity)` L0、`fix(gateway)` B3/B4、`docs(roadmap)`、memory 勿进代码提交。
 - 2026-11-07：复核 P2——采集失败区分（`Option`，`set_*` 保持旧值）、去 `expect`（`JoinError` 降级）、限频改 60s 时间窗；抽 `run_in_namespace_opt` 统一 netns 阻塞模式，`collect_local_ipv4_networks` 合并 Linux/非 Linux 分支。
+- 2026-12-18：B3 完整消歧落地（方案 A：出口改写 echo ident）；Track A「本波不做」仅保留方案 B。
