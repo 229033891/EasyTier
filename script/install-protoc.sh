@@ -78,8 +78,22 @@ url="https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VER
 mkdir -p "${INSTALL_DIR}"
 tmp_zip="$(mktemp)"
 curl -fsSL --retry 3 -o "${tmp_zip}" "${url}"
-# -o: overwrite without prompting (needed on Windows runners / busy temp dirs)
-unzip -oq "${tmp_zip}" -d "${INSTALL_DIR}"
+# Windows Git Bash often has no unzip on PATH (ET Windows @ 2.7.14 → exit 127).
+# Prefer unzip; fall back to Python's zipfile (preinstalled on GHA runners).
+if command -v unzip >/dev/null 2>&1; then
+  # -o: overwrite without prompting (needed on Windows runners / busy temp dirs)
+  unzip -oq "${tmp_zip}" -d "${INSTALL_DIR}"
+elif command -v python3 >/dev/null 2>&1; then
+  python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
+    "${tmp_zip}" "${INSTALL_DIR}"
+elif command -v python >/dev/null 2>&1; then
+  python -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
+    "${tmp_zip}" "${INSTALL_DIR}"
+else
+  echo "need unzip or python to extract ${archive}" >&2
+  rm -f "${tmp_zip}"
+  exit 1
+fi
 rm -f "${tmp_zip}"
 
 echo "${bin_dir}" >> "${GITHUB_PATH:?}"
