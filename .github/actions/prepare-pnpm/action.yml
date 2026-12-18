@@ -50,16 +50,21 @@ runs:
         PROTOC_VERSION: '35.1'
         PROTOC_INSTALL_DIR: ${{ runner.temp }}/protoc-35.1
 
-    - name: Setup Node.js
-      uses: actions/setup-node@v5
-      with:
-        node-version: 22
-
+    # pnpm 必须先于 setup-node：setup-node@v5 默认 package-manager-cache=true，
+    # 会在 PATH 上找 pnpm；顺序反了会报 Unable to locate executable file: pnpm，
+    # 且 pnpm/action-setup 会被标成 skipped（ET Android/OpenWrt/Test @ 2.7.14）。
+    # 下方已有自管 store cache，故关掉 setup-node 的包管理器缓存，避免双重缓存。
     - name: Install pnpm
       uses: pnpm/action-setup@v5
       with:
         # 无 version 输入时从仓库根 package.json 的 packageManager 字段读取。
         run_install: false
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v5
+      with:
+        node-version: 22
+        package-manager-cache: false
 
     - name: Get pnpm store directory
       shell: bash

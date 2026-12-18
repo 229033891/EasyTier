@@ -105,6 +105,8 @@ Agent / 人工均适用：**未完成 §1 不要提交**。
 - [ ] **跨 job 传产物时，别让接收方依赖绝对路径**：容器里 `cargo nextest archive` 会写入容器工作区路径（`/__w/...`），下游若跑在普通 runner（`/home/runner/work/...`）就会找不到 `Cargo.toml`。约定加 `--workspace-remap "$GITHUB_WORKSPACE"`，两种模式下都成立。
 - [ ] **不要给 `setup-android` 硬编码 `cmdline-tools-version`**：该值被拼进 Google 下载 URL，旧 major 会被下架；runner 镜像升级后也必然与预装版本不匹配 → 404（ET Android #471）。用 action 默认，或固定前先验证 URL 返回 200。详见 §5 的 2026-11-15 条目。
 - [ ] **`ubuntu-latest` 切大版本会同时改变预装工具链与 benchmark 时序**：同一代码忽绿忽红先对比 run 的 `Image:` / `Version:`；时序敏感的 job 固定 `runs-on: ubuntu-24.04`，不要直接调阈值。详见 §5 的 2026-11-15 条目。
+- [ ] **`prepare-pnpm`：先 `pnpm/action-setup` 再 `setup-node`**：`setup-node@v5` 默认 `package-manager-cache: true` 会找 `pnpm`；顺序反了 → `Unable to locate executable file: pnpm`，且 Install pnpm 被 skipped。自管 store cache 时设 `package-manager-cache: false`。详见 §5 的 2026-12-18 条目。
+- [ ] **`install-protoc.sh` 勿假定有 `unzip`**：Windows Git Bash 常无 `unzip`（exit 127）。缺则用 `python3`/`python` 的 `zipfile` 解压。详见 §5 的 2026-12-18 条目。
 
 ---
 
@@ -131,6 +133,23 @@ Agent / 人工均适用：**未完成 §1 不要提交**。
 ---
 
 ## 5. 失败记录（新 → 旧）
+
+### 2026-12-18 — prepare-pnpm 顺序 / Windows 缺 unzip：打包 Prepare 全挂
+
+| 项 | 内容 |
+|----|------|
+| 仓库/分支 | `229033891/EasyTier` `releases/v2.7.14` @ `d6e03ba3` |
+| Run | ET Android `50300982234`、ET OpenWrt `50300982138`、ET Windows `50300982008`、ET Test Build test（同 push） |
+| 失败 job | `build-mobile` / `build-bins` / `build-gui|headless|web-embed` → Prepare build environment |
+| 根因一类 | env（composite / 脚本假设），与业务代码无关 |
+| 状态 | 已修复（`prepare-pnpm` 调换顺序 + `package-manager-cache: false`；`install-protoc.sh` 回退 python zipfile） |
+
+**摘要**：版本 bump 触发的打包 CI 在进编译前全部失败，两处独立环境问题：
+
+1. **Linux（Android / OpenWrt / ET Test Build）**：`prepare-pnpm` 先 `setup-node@v5` 再 `pnpm/action-setup`。前者默认要找 `pnpm` 做 cache → `Unable to locate executable file: pnpm`，后者被标 skipped。
+2. **Windows**：`script/install-protoc.sh` 调用 `unzip`，Git Bash PATH 无此命令 → exit 127。
+
+**防再犯**：见 §3 对应两条；改 `prepare-pnpm` / `js.yml` / `install-protoc.sh` 后应用同一约定。
 
 ### 2026-11-15 — `ubuntu-latest` 漂到 26.04：ET Android 旧 SDK 包 404、ET Test bench 阈值误报
 

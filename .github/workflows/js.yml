@@ -44,14 +44,16 @@ jobs:
           PROTOC_VERSION: '35.1'
           PROTOC_INSTALL_DIR: ${{ runner.temp }}/protoc-35.1
 
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 22
-
+      # pnpm 先于 setup-node（见 prepare-pnpm/action.yml 注释）
       - uses: pnpm/action-setup@v5
         with:
           # 无 version 输入时从仓库根 package.json 的 packageManager 字段读取。
           run_install: false
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          package-manager-cache: false
 
       - name: Install dependencies
         run: pnpm --dir easytier-js install --frozen-lockfile
