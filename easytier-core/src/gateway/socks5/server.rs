@@ -9,10 +9,122 @@ use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
+use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::time::{Instant, timeout};
 use tracing::{debug, error, info, trace};
+
+/// How long a SOCKS5 TCP relay may sit with **no bytes either way** before we
+/// tear it down.
+///
+/// `tokio::io::copy_bidirectional` half-closes the outbound write on client EOF
+/// and then waits forever for the remote FIN. Push endpoints that never FIN
+/// leave the outbound socket in `FIN-WAIT-2` (and the accepted socket in
+/// `CLOSE-WAIT`) until the process hits `EMFILE`. A shared idle clock bounds
+/// that residue without killing long downloads: traffic on either direction
+/// refreshes the clock, so a quiet upload side during an active download does
+/// not trip the timer.
+const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+struct TransferIdleClock {
+    start: Instant,
+    last_activity_ms: AtomicU64,
+}
+
+impl TransferIdleClock {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            last_activity_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+
+    fn touch(&self) {
+        self.last_activity_ms
+            .store(self.now_ms(), Ordering::Release);
+    }
+
+    fn idle_ms(&self) -> u64 {
+        self.now_ms()
+            .saturating_sub(self.last_activity_ms.load(Ordering::Acquire))
+    }
+}
+
+async fn copy_one_direction_shared_idle<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    clock: &TransferIdleClock,
+    idle: Duration,
+) -> io::Result<u64>
+where
+    R: AsyncRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    let idle_ms = idle.as_millis() as u64;
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut total = 0u64;
+    loop {
+        // Slice the wait so the sibling direction can refresh shared activity.
+        let wait = Duration::from_millis(idle_ms.saturating_sub(clock.idle_ms()).max(1));
+        match timeout(wait, reader.read(&mut buf)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                clock.touch();
+                writer.write_all(&buf[..n]).await?;
+                total += n as u64;
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                if clock.idle_ms() >= idle_ms {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "socks5 transfer idle timeout",
+                    ));
+                }
+            }
+        }
+    }
+    match writer.shutdown().await {
+        Ok(()) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotConnected
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+            ) => {}
+        Err(e) => return Err(e),
+    }
+    // Half-close counts as activity so the remaining direction still gets a
+    // full idle window to drain or FIN.
+    clock.touch();
+    Ok(total)
+}
+
+async fn copy_bidirectional_with_idle<A, B>(
+    a: &mut A,
+    b: &mut B,
+    idle: Duration,
+) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    let clock = TransferIdleClock::new();
+    let (mut a_reader, mut a_writer) = tokio::io::split(a);
+    let (mut b_reader, mut b_writer) = tokio::io::split(b);
+    tokio::try_join!(
+        copy_one_direction_shared_idle(&mut a_reader, &mut b_writer, &clock, idle),
+        copy_one_direction_shared_idle(&mut b_reader, &mut a_writer, &clock, idle),
+    )
+}
 
 #[derive(Clone)]
 pub(crate) struct Config<A: Authentication = DenyAuthentication> {
@@ -603,15 +715,17 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
     }
 }
 
-/// Copy data between two peers
-/// Using 2 different generators, because they could be different structs with same traits.
+/// Copy data between two peers until EOF or shared idle timeout.
 async fn transfer<I, O>(mut inbound: I, mut outbound: O) -> Result<()>
 where
     I: AsyncRead + AsyncWrite + Unpin,
     O: AsyncRead + AsyncWrite + Unpin,
 {
-    match tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await {
+    match copy_bidirectional_with_idle(&mut inbound, &mut outbound, TRANSFER_IDLE_TIMEOUT).await {
         Ok(res) => info!("transfer closed ({}, {})", res.0, res.1),
+        Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+            info!(?err, "transfer ended on idle timeout");
+        }
         Err(err) => error!("transfer error: {:?}", err),
     };
 
@@ -872,5 +986,59 @@ mod tests {
             .err()
             .expect("wrong password must reject authentication");
         assert!(matches!(err, SocksError::AuthenticationRejected(_)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_timeout_ends_relay_when_remote_never_fins() {
+        let (mut client, mut client_peer) = tokio::io::duplex(64);
+        let (_remote_app, mut outbound) = tokio::io::duplex(64);
+
+        let relay = tokio::spawn(async move {
+            copy_bidirectional_with_idle(&mut client_peer, &mut outbound, Duration::from_secs(5))
+                .await
+        });
+
+        client.write_all(b"hi").await.unwrap();
+        // Half-close without a matching remote FIN (remote_app stays open/silent).
+        client.shutdown().await.unwrap();
+        drop(client);
+
+        // With paused time, wait on the join so Tokio auto-advances through the
+        // shared idle timer the relay parks on after EOF.
+        let result = tokio::time::timeout(Duration::from_secs(6), relay)
+            .await
+            .expect("relay must finish after idle")
+            .expect("relay task");
+        let err = result.expect_err("idle silence must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn active_unidirectional_download_does_not_trip_idle() {
+        let (mut client, mut client_peer) = tokio::io::duplex(256);
+        let (mut remote_app, mut outbound) = tokio::io::duplex(256);
+
+        let relay = tokio::spawn(async move {
+            copy_bidirectional_with_idle(&mut client_peer, &mut outbound, Duration::from_secs(5))
+                .await
+        });
+
+        // Quiet client, chatty remote — must keep the shared clock alive.
+        for round in 0..4u8 {
+            remote_app.write_all(&[round; 8]).await.unwrap();
+            let mut buf = [0u8; 8];
+            client.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, [round; 8]);
+            tokio::time::advance(Duration::from_secs(3)).await;
+        }
+
+        assert!(
+            !relay.is_finished(),
+            "unidirectional download must outlive per-leg silence"
+        );
+
+        drop(client);
+        drop(remote_app);
+        let _ = tokio::time::timeout(Duration::from_secs(1), relay).await;
     }
 }
