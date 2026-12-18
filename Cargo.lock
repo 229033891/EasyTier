@@ -2543,7 +2543,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "easytier"
-version = "2.7.13"
+version = "2.7.14"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2673,7 +2673,7 @@ dependencies = [
 
 [[package]]
 name = "easytier-benches"
-version = "2.7.13"
+version = "2.7.14"
 dependencies = [
  "criterion",
  "easytier-core",
@@ -2682,7 +2682,7 @@ dependencies = [
 
 [[package]]
 name = "easytier-config-wasm"
-version = "2.7.13"
+version = "2.7.14"
 dependencies = [
  "easytier-core",
  "wasm-bindgen",
@@ -2690,7 +2690,7 @@ dependencies = [
 
 [[package]]
 name = "easytier-core"
-version = "2.7.13"
+version = "2.7.14"
 dependencies = [
  "aes-gcm 0.11.1",
  "anyhow",
@@ -2773,7 +2773,7 @@ dependencies = [
 
 [[package]]
 name = "easytier-gui"
-version = "2.7.13"
+version = "2.7.14"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2815,7 +2815,7 @@ dependencies = [
 
 [[package]]
 name = "easytier-mini"
-version = "2.7.13"
+version = "2.7.14"
 dependencies = [
  "anyhow",
  "easytier",
@@ -2879,7 +2879,7 @@ dependencies = [
 
 [[package]]
 name = "easytier-proto"
-version = "2.7.13"
+version = "2.7.14"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2941,7 +2941,7 @@ dependencies = [
 
 [[package]]
 name = "easytier-web"
-version = "2.7.13"
+version = "2.7.14"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -9862,7 +9862,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-vpnservice"
-version = "2.7.13"
+version = "2.7.14"
 dependencies = [
  "serde",
  "tauri",

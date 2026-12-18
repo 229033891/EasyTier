@@ -1,7 +1,7 @@
 {
   "name": "easytier-gui",
   "type": "module",
-  "version": "2.7.13",
+  "version": "2.7.14",
   "private": true,
   "scripts": {
     "dev": "pnpm --dir ../easytier-web/frontend-lib build && vite",
