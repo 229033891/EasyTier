@@ -3,7 +3,7 @@
 //!
 //! Two shapes of head-of-line blocking are addressed here:
 //!
-//! 1. **Intra-conn**: the tunnel ring is a single 32-slot FIFO; a bulk flow
+//! 1. **Intra-conn**: the tunnel ring is a single bounded FIFO; a bulk flow
 //!    filling it stalls interactive flows behind it for up to `EGRESS_WAIT`
 //!    per packet. [`EgressFairQueue`] re-schedules egress into per-flow lanes
 //!    drained round-robin, with a priority lane for control packets.

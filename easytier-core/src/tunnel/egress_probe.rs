@@ -40,8 +40,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-/// Must match `channel(32)` in [`crate::tunnel::mpsc::MpscTunnel::new`].
-pub const EGRESS_QUEUE_CAP: u64 = 32;
+/// Must match `channel(...)` in [`crate::tunnel::mpsc::MpscTunnel::new`].
+///
+/// Was 32 (~26 ms of 1352 B packets at 1.6 MB/s). Deepened so ordinary bursts
+/// are absorbed before `BufferFull` without changing the "full ⇒ drop / do not
+/// tear the conn" contract; stuck-sink rebuild still rides
+/// `LOCAL_CONGESTION_CLOSE_AFTER` on the keepalive path.
+pub const EGRESS_QUEUE_CAP: u64 = 128;
 
 /// A single `feed`/`flush` slower than this is reported on its own.
 const SLOW_FEED_MS: u64 = 200;
@@ -56,7 +61,7 @@ fn now_ms() -> u64 {
 pub struct EgressProbe {
     name: String,
     registered: bool,
-    /// Items currently sitting in the 32-slot egress channel.
+    /// Items currently sitting in the egress channel.
     queued: AtomicU64,
     enqueued: AtomicU64,
     /// `try_send` rejected because the channel was full (`BufferFull`) — the

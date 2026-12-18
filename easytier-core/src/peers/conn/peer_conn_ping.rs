@@ -94,7 +94,7 @@ const LOCAL_CONGESTION_CLOSE_AFTER: Duration = Duration::from_secs(30);
 
 /// Floor for the keepalive's bounded wait on a full egress queue.
 ///
-/// Sized for the ordinary saturated case: at line rate a 32-slot queue frees a
+/// Sized for the ordinary saturated case: at line rate the egress queue frees a
 /// slot every few microseconds, so 50 ms is already ~4 orders of magnitude more
 /// than needed. It exists to absorb scheduling jitter, not queue depth.
 const CONTROL_EGRESS_WAIT_FLOOR: Duration = Duration::from_millis(50);
@@ -758,10 +758,10 @@ impl PeerConnPinger {
         // A full data ring must not be scored as a *path* miss, but it must not
         // be reported as local congestion on the first `BufferFull` either.
         //
-        // Measured 2026-11-09 (`.16`, line rate 113 MB/s): the 32-slot egress
-        // queue is full *continuously* for as long as the link stays saturated
-        // — data keeps getting in through `send().await` (max wait 5 ms) while
-        // the keepalive's `try_send` failed on essentially every round
+        // Measured 2026-11-09 (`.16`, line rate 113 MB/s): the egress queue is
+        // full *continuously* for as long as the link stays saturated — data
+        // keeps getting in through `send().await` (max wait 5 ms) while the
+        // keepalive's `try_send` failed on essentially every round
         // (`enq_full` +3/s, `enq_blocked_max_ms=5`). Declaring congestion
         // immediately therefore turns a healthy saturated link into 30-40 s of
         // `egress full for too long` and then a teardown, on both ends.

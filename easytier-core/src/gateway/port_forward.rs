@@ -802,12 +802,23 @@ async fn copy_tcp<S>(mut incoming: S, mut outgoing: DataPlaneTcpStream, dst_addr
 where
     S: VirtualTcpSocket,
 {
-    match tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await {
+    match crate::gateway::idle_copy::copy_bidirectional_with_idle(
+        &mut incoming,
+        &mut outgoing,
+        crate::gateway::idle_copy::DEFAULT_RELAY_IDLE_TIMEOUT,
+    )
+    .await
+    {
         Ok((from_client, from_server)) => tracing::info!(
             ?dst_addr,
             from_client,
             from_server,
             "port-forward connection finished"
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => tracing::info!(
+            ?error,
+            ?dst_addr,
+            "port-forward connection ended on idle timeout"
         ),
         Err(error) => tracing::error!(?error, ?dst_addr, "port-forward connection failed"),
     }

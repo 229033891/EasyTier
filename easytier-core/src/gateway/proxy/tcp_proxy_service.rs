@@ -523,7 +523,14 @@ async fn copy_bidirectional(
 ) -> Result<(), ProxyRuntimeError> {
     // Forward EOF to the opposite writer while continuing to relay its reply.
     // Returning on the first EOF would discard responses to half-closed requests.
-    tokio::io::copy_bidirectional(src, dst).await?;
+    // Shared idle bounds FIN-WAIT-2 residue when the peer never FINs (same as
+    // SOCKS5 / port-forward); see `gateway::idle_copy`.
+    crate::gateway::idle_copy::copy_bidirectional_with_idle(
+        src,
+        dst,
+        crate::gateway::idle_copy::DEFAULT_RELAY_IDLE_TIMEOUT,
+    )
+    .await?;
     Ok(())
 }
 

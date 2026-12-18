@@ -53,10 +53,11 @@ use crate::{
 /// Per-destination forward queue depth.
 ///
 /// Sized to absorb a short TCP burst without holding unbounded memory when the
-/// next hop is stuck. Larger than the PeerConn mpsc (32) so the lane can keep a
+/// next hop is stuck. Larger than the PeerConn mpsc
+/// ([`crate::tunnel::egress_probe::EGRESS_QUEUE_CAP`]) so the lane can keep a
 /// little work ready while the 100ms egress wait drains; small enough that a
 /// dead peer cannot pin megabytes.
-pub(crate) const FORWARD_EGRESS_QUEUE_CAP: usize = 64;
+pub(crate) const FORWARD_EGRESS_QUEUE_CAP: usize = 256;
 
 /// How long a drain task waits for the next packet before reclaiming its lane.
 ///
@@ -435,7 +436,11 @@ mod tests {
     fn queue_cap_constant_is_above_peerconn_mpsc() {
         // PeerConn MpscTunnel uses 32; lane must be able to hold a little more
         // so try_enqueue absorbs bursts the 100ms egress wait can drain.
-        const { assert!(FORWARD_EGRESS_QUEUE_CAP > 32) };
+        const {
+            assert!(
+                FORWARD_EGRESS_QUEUE_CAP as u64 > crate::tunnel::egress_probe::EGRESS_QUEUE_CAP
+            );
+        };
     }
 
     #[tokio::test]

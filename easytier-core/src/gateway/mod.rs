@@ -5,6 +5,9 @@
 #[cfg(feature = "proxy-smoltcp-stack")]
 mod dataplane;
 pub mod dhcp;
+/// Shared TCP relay copy with idle timeout (SOCKS5 / TCP proxy / port-forward).
+#[cfg(feature = "proxy-packet")]
+pub(crate) mod idle_copy;
 pub mod magic_dns;
 #[cfg(feature = "proxy-smoltcp-stack")]
 mod port_forward;
