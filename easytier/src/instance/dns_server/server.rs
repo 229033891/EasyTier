@@ -7,7 +7,6 @@ use hickory_proto::rr::LowerName;
 use hickory_resolver::config::{
     ConnectionConfig, NameServerConfig, ProtocolConfig, ResolverOpts, ServerOrderingStrategy,
 };
-use hickory_resolver::system_conf::read_system_conf;
 use hickory_server::server::Server as HickoryDnsServer;
 use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
 use hickory_server::store::forwarder::{ForwardConfig, ForwardZoneHandler};
@@ -23,7 +22,9 @@ use tokio::sync::RwLock;
 #[cfg(test)]
 use tokio::sync::RwLockReadGuard;
 
-use crate::common::dns::{get_default_resolver_config, magic_dns_forward_connector};
+use crate::common::dns::{
+    get_default_resolver_config, magic_dns_forward_connector, read_system_dns_conf,
+};
 
 use super::config::{GeneralConfig, Record, RunConfig, SplitForwarderConfig};
 
@@ -191,7 +192,7 @@ fn build_system_forward_config(excluded: &[IpAddr]) -> Result<ForwardConfig> {
     // same failover budget as explicit `upstream_dns` (Windows `read_system_conf`
     // otherwise returns ResolverOpts::default: 2 concurrent × 5s × 2 attempts).
     let system_conf =
-        read_system_conf().unwrap_or((get_default_resolver_config(), ResolverOpts::default()));
+        read_system_dns_conf().unwrap_or((get_default_resolver_config(), ResolverOpts::default()));
     let servers: Vec<_> = system_conf
         .0
         .name_servers()
