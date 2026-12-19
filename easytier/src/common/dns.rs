@@ -289,8 +289,8 @@ fn prefer_physical_bound_dns() -> bool {
 #[cfg(feature = "dns-resolver")]
 pub fn get_default_resolver_config() -> ResolverConfig {
     ResolverConfig::from_name_servers(vec![
+        NameServerConfig::udp("119.29.29.29".parse().unwrap()),
         NameServerConfig::udp("223.5.5.5".parse().unwrap()),
-        NameServerConfig::udp("180.184.1.1".parse().unwrap()),
     ])
 }
 
