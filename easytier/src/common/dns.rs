@@ -22,7 +22,7 @@ use hickory_net::runtime::{RuntimeProvider, TokioRuntimeProvider, iocompat::Asyn
 use hickory_proto::rr::RData;
 #[cfg(feature = "dns-resolver")]
 use hickory_resolver::config::{LookupIpStrategy, NameServerConfig, ResolverConfig, ResolverOpts};
-#[cfg(feature = "dns-resolver")]
+#[cfg(all(feature = "dns-resolver", not(target_os = "android")))]
 use hickory_resolver::system_conf::read_system_conf;
 #[cfg(feature = "dns-resolver")]
 use hickory_resolver::{Resolver, TokioResolver};
@@ -294,6 +294,27 @@ pub fn get_default_resolver_config() -> ResolverConfig {
     ])
 }
 
+/// Read the platform system resolver configuration, if available.
+///
+/// hickory-resolver 0.26's Android backend calls
+/// `ndk_context::android_context()`, which panics with "android context was
+/// not initialized" when the host app never initializes `ndk-context` (Tauri
+/// does not). Release builds use `panic = "abort"`, so the first DNS lookup /
+/// MagicDNS start would abort the whole process. Skip the system lookup on
+/// Android and let callers fall back to [`get_default_resolver_config`] (the
+/// effective 2.7.13 behavior, since Android has no `/etc/resolv.conf`).
+#[cfg(feature = "dns-resolver")]
+pub fn read_system_dns_conf() -> Option<(ResolverConfig, ResolverOpts)> {
+    #[cfg(target_os = "android")]
+    {
+        None
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        read_system_conf().ok()
+    }
+}
+
 /// Cap resolver wall-clock risk shared by STUN/host DNS and MagicDNS system
 /// forward paths. Windows `read_system_conf` returns `ResolverOpts::default`
 /// (2 concurrent × 5s × 2 attempts); without this override a single lookup can
@@ -309,10 +330,9 @@ fn apply_bounded_resolver_budget(opts: &mut ResolverOpts) {
 
 #[cfg(feature = "dns-resolver")]
 fn resolver_config() -> (ResolverConfig, ResolverOpts) {
-    let system_cfg = read_system_conf();
     let mut config = get_default_resolver_config();
     let mut options = ResolverOpts::default();
-    if let Ok(system) = system_cfg {
+    if let Some(system) = read_system_dns_conf() {
         for name_server in system.0.name_servers() {
             config.add_name_server(name_server.clone());
         }
