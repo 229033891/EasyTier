@@ -113,6 +113,7 @@ crate 内设计稿（非本索引）：`easytier/docs/`（凭据计划已标 Arc
 | [ohos-downstream-builds.md](./ops/ohos-downstream-builds.md) | OHOS 下游构建 |
 | [release-version-bump.md](./ops/release-version-bump.md) | **版本号 bump 必改清单**（10 文件 / 17 处）+ 发布分支惯例 |
 | [android-startup-auto-stop.md](./ops/android-startup-auto-stop.md) | 安卓启动后马上自动停：现象 / 日志定性 / §6 同 netId 去重+宽限期（待新包验收）/ 清数据与重装 |
+| [android-dns-ndk-context.md](./ops/android-dns-ndk-context.md) | 安卓 hickory 0.26 系统 DNS：ndk-context 未初始化会 abort；安全网 + 幂等安装（global ref）+ 系统 DNS 优先 + `ET_DNS_FALLBACK_SERVERS` |
 | [ci-failure-log.md](./ops/ci-failure-log.md) | **CI/ET Test 失败追加日志** + 提交前自检（clippy / trait 导入等） |
 | [et-kernel-forward-check.md](./ops/et-kernel-forward-check.md) | **隧道节点巡检手册**：内核转发 vs relay 中转 vs 本机访问的三分口径；一键脚本（转发计数 / rp_filter / 设备与队列健康 / offload / 数据面线程）；`IpForwDatagrams` 与 `InReceives` 自洽校验；netns 加压法；改名后防火墙残留与 MTU 一致性；**SMB Multichannel 绕过隧道**与 robocopy 预分配两个测量陷阱 |
 | [openwrt-node-runbook.md](./ops/openwrt-node-runbook.md) | **OpenWrt/ImmortalWrt 节点上线必检**：流量卸载（`flow_offloading`）必须关闭，否则子网代理丢 chunked 响应尾包（页面卡 10~15s，A/B 实测）；同网段对端被钉 `via 网关` 主机路由的已知遗留与规避 |
