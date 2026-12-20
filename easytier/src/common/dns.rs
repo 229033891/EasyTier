@@ -6,7 +6,7 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        Arc, LazyLock, RwLock,
+        Arc, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -22,10 +22,14 @@ use hickory_net::runtime::{RuntimeProvider, TokioRuntimeProvider, iocompat::Asyn
 use hickory_proto::rr::RData;
 #[cfg(feature = "dns-resolver")]
 use hickory_resolver::config::{LookupIpStrategy, NameServerConfig, ResolverConfig, ResolverOpts};
-#[cfg(all(feature = "dns-resolver", not(target_os = "android")))]
+#[cfg(feature = "dns-resolver")]
 use hickory_resolver::system_conf::read_system_conf;
 #[cfg(feature = "dns-resolver")]
 use hickory_resolver::{Resolver, TokioResolver};
+#[cfg(all(feature = "dns-resolver", target_os = "android"))]
+use parking_lot::Mutex as ParkingMutex;
+#[cfg(feature = "dns-resolver")]
+use parking_lot::RwLock as ParkingRwLock;
 use tokio::net::lookup_host;
 #[cfg(feature = "dns-resolver")]
 use tokio::net::{TcpStream, UdpSocket};
@@ -286,28 +290,172 @@ fn prefer_physical_bound_dns() -> bool {
     !dns_tun_excludes().is_empty()
 }
 
+/// Env override for built-in fallback resolvers (appended after system DNS
+/// when available). Comma-separated IPs, e.g. `1.1.1.1,8.8.8.8`. Invalid
+/// entries are skipped.
+#[cfg(feature = "dns-resolver")]
+pub const DNS_FALLBACK_SERVERS_ENV: &str = "ET_DNS_FALLBACK_SERVERS";
+
+/// Built-in public resolvers used when system DNS cannot be read, or appended
+/// after system DNS servers as fallback when both are available.
+///
+/// Default (DNSPod + AliDNS) favors mainland reachability; overseas / enterprise
+/// deployments should prefer system DNS (after Android ndk-context init) or set
+/// [`DNS_FALLBACK_SERVERS_ENV`].
 #[cfg(feature = "dns-resolver")]
 pub fn get_default_resolver_config() -> ResolverConfig {
+    if let Some(from_env) = resolver_config_from_fallback_env() {
+        return from_env;
+    }
     ResolverConfig::from_name_servers(vec![
         NameServerConfig::udp("119.29.29.29".parse().unwrap()),
         NameServerConfig::udp("223.5.5.5".parse().unwrap()),
     ])
 }
 
+#[cfg(feature = "dns-resolver")]
+fn parse_fallback_servers(raw: &str) -> Vec<IpAddr> {
+    let mut servers = Vec::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        match part.parse::<IpAddr>() {
+            Ok(ip) => servers.push(ip),
+            Err(err) => {
+                tracing::warn!(
+                    server = part,
+                    %err,
+                    env = DNS_FALLBACK_SERVERS_ENV,
+                    "ignoring invalid DNS fallback server"
+                );
+            }
+        }
+    }
+    servers
+}
+
+#[cfg(feature = "dns-resolver")]
+fn fallback_config_from_env_value(raw: Option<&str>) -> Option<ResolverConfig> {
+    let servers: Vec<_> = parse_fallback_servers(raw?)
+        .into_iter()
+        .map(NameServerConfig::udp)
+        .collect();
+    if servers.is_empty() {
+        None
+    } else {
+        Some(ResolverConfig::from_name_servers(servers))
+    }
+}
+
+#[cfg(feature = "dns-resolver")]
+fn resolver_config_from_fallback_env() -> Option<ResolverConfig> {
+    let raw = std::env::var(DNS_FALLBACK_SERVERS_ENV).ok();
+    fallback_config_from_env_value(raw.as_deref())
+}
+
+#[cfg(all(feature = "dns-resolver", target_os = "android"))]
+static ANDROID_NDK_CONTEXT_READY: AtomicBool = AtomicBool::new(false);
+
+/// Serializes first-time `ndk-context` installation (its initializer asserts it
+/// is only called once); READY is published afterwards with Release ordering.
+#[cfg(all(feature = "dns-resolver", target_os = "android"))]
+static ANDROID_NDK_INSTALL_LOCK: ParkingMutex<()> = ParkingMutex::new(());
+
+#[cfg(all(feature = "dns-resolver", target_os = "android"))]
+static ANDROID_DNS_FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Install the Android application `Context` for crates that need JNI
+/// (hickory-resolver 0.26 `read_system_conf`).
+///
+/// Idempotent and thread-safe: only the first call installs the context;
+/// repeated calls (e.g. Activity recreation) are ignored. Call after the Rust
+/// library is loaded and before the first DNS lookup.
+///
+/// # Safety
+/// - `java_vm` must be a valid JNI `JavaVM*` for the lifetime of the process.
+/// - `context` must be a JNI **global reference** (created through
+///   `NewGlobalRef`) to an Android `Context` valid for the process lifetime.
+///   Local references die when the native call returns and must not be passed
+///   here; callers must keep the global reference alive for the process.
+#[cfg(all(feature = "dns-resolver", target_os = "android"))]
+pub unsafe fn install_android_ndk_context(
+    java_vm: *mut std::ffi::c_void,
+    context: *mut std::ffi::c_void,
+) {
+    if java_vm.is_null() || context.is_null() {
+        tracing::error!(
+            vm_null = java_vm.is_null(),
+            context_null = context.is_null(),
+            "refusing to install android ndk-context with null JNI pointer"
+        );
+        return;
+    }
+    if ANDROID_NDK_CONTEXT_READY.load(Ordering::Acquire) {
+        tracing::debug!("android ndk-context already installed; ignoring repeated install");
+        return;
+    }
+    let _install_guard = ANDROID_NDK_INSTALL_LOCK.lock();
+    if ANDROID_NDK_CONTEXT_READY.load(Ordering::Acquire) {
+        tracing::debug!("android ndk-context already installed; ignoring repeated install");
+        return;
+    }
+    // SAFETY: caller guarantees process-lifetime VM/global-ref pointers, and
+    // the mutex + READY check ensure `initialize_android_context` (which
+    // asserts it is called only once) runs at most once in this process.
+    ndk_context::initialize_android_context(java_vm, context);
+    ANDROID_NDK_CONTEXT_READY.store(true, Ordering::Release);
+    tracing::info!("android ndk-context installed; system DNS lookups enabled");
+    if !reload_global_dns_resolver() {
+        tracing::error!(
+            "android ndk-context installed, but global DNS resolver reload failed; previous resolver kept"
+        );
+    }
+}
+
+#[cfg(all(feature = "dns-resolver", target_os = "android"))]
+fn warn_android_dns_fallback_once(reason: &str) {
+    if ANDROID_DNS_FALLBACK_WARNED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+        .is_ok()
+    {
+        tracing::warn!(
+            %reason,
+            fallback_env = DNS_FALLBACK_SERVERS_ENV,
+            "android system DNS unavailable; using built-in fallback resolvers (install ndk-context at startup to restore system DNS)"
+        );
+    }
+}
+
 /// Read the platform system resolver configuration, if available.
 ///
-/// hickory-resolver 0.26's Android backend calls
-/// `ndk_context::android_context()`, which panics with "android context was
-/// not initialized" when the host app never initializes `ndk-context` (Tauri
-/// does not). Release builds use `panic = "abort"`, so the first DNS lookup /
-/// MagicDNS start would abort the whole process. Skip the system lookup on
-/// Android and let callers fall back to [`get_default_resolver_config`] (the
-/// effective 2.7.13 behavior, since Android has no `/etc/resolv.conf`).
+/// On Android, hickory-resolver 0.26 calls `ndk_context::android_context()`,
+/// which panics when the host never initialized `ndk-context` (Tauri ≤2.11
+/// does not). Release builds use `panic = "abort"`, so an uninitialized
+/// context aborts the process on first DNS / MagicDNS start. We only call
+/// `read_system_conf` after [`install_android_ndk_context`]; otherwise we
+/// fall back to [`get_default_resolver_config`] (2.7.13-effective behavior)
+/// and emit a one-shot warn. Read failures after installation always warn so
+/// a broken JNI context is visible.
 #[cfg(feature = "dns-resolver")]
 pub fn read_system_dns_conf() -> Option<(ResolverConfig, ResolverOpts)> {
     #[cfg(target_os = "android")]
     {
-        None
+        if !ANDROID_NDK_CONTEXT_READY.load(Ordering::Acquire) {
+            warn_android_dns_fallback_once("ndk-context not installed yet");
+            return None;
+        }
+        match read_system_conf() {
+            Ok(cfg) => Some(cfg),
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    "android system DNS read failed after ndk-context install; using built-in fallback resolvers"
+                );
+                None
+            }
+        }
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -328,28 +476,88 @@ fn apply_bounded_resolver_budget(opts: &mut ResolverOpts) {
         hickory_resolver::config::ServerOrderingStrategy::UserProvidedOrder;
 }
 
+/// Merge system DNS (preferred: private / split-horizon names) with fallback
+/// servers (appended after, only used when system servers fail).
+#[cfg(feature = "dns-resolver")]
+fn merge_system_and_fallback(
+    system: Option<ResolverConfig>,
+    fallback: ResolverConfig,
+) -> ResolverConfig {
+    match system {
+        Some(mut config) => {
+            for name_server in fallback.name_servers() {
+                config.add_name_server(name_server.clone());
+            }
+            config
+        }
+        None => fallback,
+    }
+}
+
 #[cfg(feature = "dns-resolver")]
 fn resolver_config() -> (ResolverConfig, ResolverOpts) {
-    let mut config = get_default_resolver_config();
-    let mut options = ResolverOpts::default();
-    if let Some(system) = read_system_dns_conf() {
-        for name_server in system.0.name_servers() {
-            config.add_name_server(name_server.clone());
-        }
-        options = system.1;
-    }
+    let (system, mut options) = match read_system_dns_conf() {
+        Some((config, options)) => (Some(config), options),
+        None => (None, ResolverOpts::default()),
+    };
     apply_bounded_resolver_budget(&mut options);
     options.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
+    let config = merge_system_and_fallback(system, get_default_resolver_config());
     (config, options)
 }
 
 #[cfg(feature = "dns-resolver")]
-static RESOLVER: LazyLock<Arc<TokioResolver>> = LazyLock::new(|| {
+fn try_build_global_dns_resolver() -> Result<Arc<TokioResolver>, String> {
     let (config, options) = resolver_config();
     let builder = TokioResolver::builder_with_config(config, TokioRuntimeProvider::default())
         .with_options(options);
-    Arc::new(builder.build().expect("global DNS resolver build failed"))
-});
+    builder.build().map(Arc::new).map_err(|err| err.to_string())
+}
+
+#[cfg(feature = "dns-resolver")]
+fn build_global_dns_resolver() -> Arc<TokioResolver> {
+    try_build_global_dns_resolver()
+        .unwrap_or_else(|err| panic!("global DNS resolver build failed: {err}"))
+}
+
+/// Process-wide hickory resolver. Reloadable so Android can pick up system DNS
+/// after [`install_android_ndk_context`] (a plain `LazyLock` would freeze the
+/// first pre-init snapshot forever).
+#[cfg(feature = "dns-resolver")]
+static RESOLVER: OnceLock<ParkingRwLock<Arc<TokioResolver>>> = OnceLock::new();
+
+#[cfg(feature = "dns-resolver")]
+fn resolver_slot() -> &'static ParkingRwLock<Arc<TokioResolver>> {
+    RESOLVER.get_or_init(|| ParkingRwLock::new(build_global_dns_resolver()))
+}
+
+#[cfg(feature = "dns-resolver")]
+fn global_dns_resolver() -> Arc<TokioResolver> {
+    resolver_slot().read().clone()
+}
+
+/// Rebuild the process-wide resolver from current system / fallback config.
+///
+/// Returns `false` and keeps the previous resolver if building fails, so JNI
+/// callers never panic across the FFI boundary.
+#[cfg(feature = "dns-resolver")]
+pub fn reload_global_dns_resolver() -> bool {
+    match try_build_global_dns_resolver() {
+        Ok(built) => {
+            let slot = RESOLVER.get_or_init(|| ParkingRwLock::new(built.clone()));
+            *slot.write() = built;
+            tracing::debug!("global DNS resolver reloaded");
+            true
+        }
+        Err(err) => {
+            tracing::error!(
+                %err,
+                "failed to rebuild global DNS resolver; keeping previous resolver"
+            );
+            false
+        }
+    }
+}
 
 #[cfg(feature = "dns-resolver")]
 const SYSTEM_DNS_LOOKUP_TIMEOUT: Duration = Duration::from_millis(800);
@@ -652,7 +860,8 @@ impl RuntimeDnsResolver {
                     Ok(addresses)
                 },
                 async {
-                    let lookup = RESOLVER.lookup_ip(host);
+                    let resolver = global_dns_resolver();
+                    let lookup = resolver.lookup_ip(host);
                     let response = match tokio::time::timeout(HICKORY_LOOKUP_TIMEOUT, lookup).await
                     {
                         Ok(result) => result.with_context(|| {
@@ -779,7 +988,8 @@ impl DnsRecordResolver for RuntimeDnsResolver {
     async fn resolve_srv(&self, query: DnsQuery) -> anyhow::Result<Vec<DnsSrvRecord>> {
         let context = RuntimeDnsIoContext::from_socket_context(&query.context);
         let response = if context.is_process_default() && !prefer_physical_bound_dns() {
-            match tokio::time::timeout(HICKORY_LOOKUP_TIMEOUT, RESOLVER.srv_lookup(&query.host))
+            let resolver = global_dns_resolver();
+            match tokio::time::timeout(HICKORY_LOOKUP_TIMEOUT, resolver.srv_lookup(&query.host))
                 .await
             {
                 Ok(result) => result?,
@@ -832,7 +1042,7 @@ impl DnsRecordResolver for RuntimeDnsResolver {
 
 #[cfg(feature = "dns-resolver")]
 async fn resolve_txt_record(domain_name: &str) -> Result<String, Error> {
-    let r = RESOLVER.clone();
+    let r = global_dns_resolver();
     let lookup = r.txt_lookup(domain_name.to_owned());
     let response = match tokio::time::timeout(HICKORY_LOOKUP_TIMEOUT, lookup).await {
         Ok(result) => {
@@ -934,7 +1144,8 @@ async fn socket_addrs_with_system_resolver(
                     %host,
                     "underlay-bound DNS failed; falling back to process-default hickory"
                 );
-                RESOLVER
+                let resolver = global_dns_resolver();
+                resolver
                     .lookup_ip(&host)
                     .await
                     .with_context(|| {
@@ -1050,6 +1261,65 @@ mod tests {
         let before = prefer_physical_bound_dns();
         register_dns_tun_exclude("");
         assert_eq!(prefer_physical_bound_dns(), before);
+    }
+
+    #[cfg(feature = "dns-resolver")]
+    #[test]
+    fn fallback_servers_parser_skips_empty_and_invalid_entries() {
+        assert_eq!(
+            parse_fallback_servers("1.1.1.1, 8.8.8.8,not-an-ip, ,"),
+            vec![
+                IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
+                IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)),
+            ]
+        );
+        assert!(parse_fallback_servers(" , ,bogus").is_empty());
+        assert_eq!(
+            parse_fallback_servers(" 2001:4860:4860::8888 "),
+            vec!["2001:4860:4860::8888".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    #[cfg(feature = "dns-resolver")]
+    #[test]
+    fn fallback_config_from_env_value_parses_valid_and_rejects_empty() {
+        let cfg = fallback_config_from_env_value(Some("1.1.1.1, 8.8.8.8, not-an-ip"))
+            .expect("valid entries should yield servers");
+        let ips: Vec<_> = cfg.name_servers().iter().map(|s| s.ip).collect();
+        assert_eq!(
+            ips,
+            vec![
+                IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
+                IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)),
+            ]
+        );
+        assert!(fallback_config_from_env_value(Some(" , ,bogus")).is_none());
+        assert!(fallback_config_from_env_value(None).is_none());
+    }
+
+    #[cfg(feature = "dns-resolver")]
+    #[test]
+    fn system_dns_is_preferred_over_fallback_servers() {
+        let system = ResolverConfig::from_name_servers(vec![NameServerConfig::udp(
+            "10.0.0.53".parse().unwrap(),
+        )]);
+        let fallback = ResolverConfig::from_name_servers(vec![NameServerConfig::udp(
+            "119.29.29.29".parse().unwrap(),
+        )]);
+
+        let merged = merge_system_and_fallback(Some(system), fallback.clone());
+        let ips: Vec<_> = merged.name_servers().iter().map(|s| s.ip).collect();
+        assert_eq!(
+            ips,
+            vec![
+                "10.0.0.53".parse::<IpAddr>().unwrap(),
+                "119.29.29.29".parse::<IpAddr>().unwrap(),
+            ]
+        );
+
+        let merged = merge_system_and_fallback(None, fallback);
+        let ips: Vec<_> = merged.name_servers().iter().map(|s| s.ip).collect();
+        assert_eq!(ips, vec!["119.29.29.29".parse::<IpAddr>().unwrap()]);
     }
 
     #[test]
