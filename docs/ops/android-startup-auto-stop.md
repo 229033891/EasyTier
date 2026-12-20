@@ -136,6 +136,7 @@ A9 已落地：Kotlin `registerDefaultNetworkCallback` + `setUnderlyingNetworks`
 | `failed to attach mobile TUN fd` / `TunDeviceError` | TUN fd / A8·A10 类问题 |
 | 只有握手 Timeout、`no peer in graph`，长时间无 stop | 对端不可达 / 凭据 / 网络，不是「自动停」 |
 | 日志里有 panic / FATAL / tombstone | 真崩溃，另案处理 |
+| 2.7.14+ 等 VPN 授权时进程直接没了；logcat 含 `android context was not initialized` | **hickory 0.26 + 未装 ndk-context** → 见 [`android-dns-ndk-context.md`](./android-dns-ndk-context.md) |
 
 ---
 
