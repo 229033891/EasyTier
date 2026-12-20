@@ -64,6 +64,9 @@ windows = { workspace = true, features = [
 [target.'cfg(target_family = "unix")'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21.1"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework-sys = "2.17.0"
 

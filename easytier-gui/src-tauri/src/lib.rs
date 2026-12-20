@@ -9,6 +9,9 @@ mod underlay_reconnect_grace;
 #[cfg(target_os = "android")]
 mod android_vpn_watchdog;
 
+#[cfg(target_os = "android")]
+mod android_ndk_context;
+
 use anyhow::Context;
 #[cfg(target_os = "android")]
 use easytier::instance::factory::subscribe_native_instance_event;

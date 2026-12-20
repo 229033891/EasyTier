@@ -35,8 +35,34 @@ mod network_api;
 mod strings;
 
 use jni::JNIEnv;
+#[cfg(target_os = "android")]
+use jni::objects::GlobalRef;
 use jni::objects::{JClass, JObject, JObjectArray, JString};
 use jni::sys::{jboolean, jint, jstring};
+
+/// Pins the application Context as a process-lifetime JNI global reference;
+/// `ndk-context` stores its raw `jobject` and uses it from later DNS lookups.
+#[cfg(target_os = "android")]
+static ANDROID_CONTEXT_REF: std::sync::OnceLock<GlobalRef> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+fn android_context_global_ref(env: &JNIEnv, context: &JObject) -> Option<jni::sys::jobject> {
+    if let Some(existing) = ANDROID_CONTEXT_REF.get() {
+        return Some(existing.as_obj().as_raw());
+    }
+    match env.new_global_ref(context) {
+        Ok(global) => {
+            // If another thread won the race, `set` returns our extra ref and
+            // drops it; the stored one remains valid for the process.
+            let _ = ANDROID_CONTEXT_REF.set(global);
+            ANDROID_CONTEXT_REF.get().map(|g| g.as_obj().as_raw())
+        }
+        Err(err) => {
+            log::error!("new_global_ref for Android Context failed: {err:?}");
+            None
+        }
+    }
+}
 
 /// Attach a TUN file descriptor to an EasyTier network instance.
 ///
@@ -302,4 +328,41 @@ pub extern "system" fn Java_com_easytier_jni_EasyTierJNI_setMagicDnsOsWired(
 ) {
     logger::init();
     easytier_core::gateway::magic_dns::set_magic_dns_os_wired(wired != jni::sys::JNI_FALSE);
+}
+
+/// Install Android application Context into `ndk-context` for system DNS.
+///
+/// Idempotent: repeated calls reuse the pinned global reference and are
+/// ignored by `install_android_ndk_context`. Safe to call on Activity
+/// recreation.
+///
+/// Java: `EasyTierJNI.installAndroidNdkContext(context: Context)`
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_easytier_jni_EasyTierJNI_installAndroidNdkContext(
+    env: JNIEnv,
+    _class: JClass,
+    context: JObject,
+) {
+    logger::init();
+    let Ok(vm) = env.get_java_vm() else {
+        log::error!("installAndroidNdkContext: get_java_vm failed");
+        return;
+    };
+    if context.as_raw().is_null() {
+        log::error!("installAndroidNdkContext: null Context");
+        return;
+    }
+    let Some(context_ptr) = android_context_global_ref(&env, &context) else {
+        log::error!("installAndroidNdkContext: failed to pin Context as global ref");
+        return;
+    };
+    // SAFETY: `context_ptr` is a process-lifetime JNI global reference kept in
+    // `ANDROID_CONTEXT_REF`; `vm` is valid for the process lifetime.
+    unsafe {
+        easytier::common::dns::install_android_ndk_context(
+            vm.get_java_vm_pointer() as *mut std::ffi::c_void,
+            context_ptr as *mut std::ffi::c_void,
+        );
+    }
 }

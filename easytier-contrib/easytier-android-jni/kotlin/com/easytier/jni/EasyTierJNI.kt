@@ -1,5 +1,7 @@
 package com.easytier.jni
 
+import android.content.Context
+
 fun interface ConfigServerEventCallback {
     fun onEvent(eventJson: String)
 }
@@ -10,6 +12,12 @@ object EasyTierJNI {
         // 加载本地库
         System.loadLibrary("easytier_android_jni")
     }
+
+    /**
+     * 安装 Application Context 到 Rust `ndk-context`，供 hickory 读取系统 DNS。
+     * 内部幂等（Context 以 JNI global ref 保活），可重复调用；建议在首次 DNS / MagicDNS 之前调用。
+     */
+    @JvmStatic external fun installAndroidNdkContext(context: Context)
 
     /**
      * 设置 TUN 文件描述符
