@@ -273,8 +273,8 @@ onMounted(load);
                     </td>
                     <td>
                         <div class="flex flex-col gap-0.5">
-                            <code class="et-code text-xs">udp://&lt;host&gt;:22020/{{ row.token }}</code>
-                            <code class="et-code text-xs">tcp://&lt;host&gt;:22020/{{ row.token }}</code>
+                            <code class="et-code text-xs">wss://&lt;host&gt;/__et_ws/{{ row.token }}</code>
+                            <code class="et-code text-xs">ws://&lt;host&gt;:22020/__et_ws/{{ row.token }}</code>
                         </div>
                     </td>
                     <td class="whitespace-nowrap">{{ Utils.formatEventTime(row.create_time) }}</td>

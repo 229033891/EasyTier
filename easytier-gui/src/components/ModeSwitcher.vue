@@ -1,6 +1,14 @@
 <script setup lang="ts">
+import type { ConfigServerScheme } from 'easytier-frontend-lib'
 import type { Mode, NormalMode, RemoteMode, ServiceMode, WebClientConfig } from '~/composables/mode'
 import { appConfigDir, appLogDir, join } from '@tauri-apps/api/path'
+import {
+  buildConfigServerUrl,
+  CONFIG_SERVER_DEFAULT_SCHEME,
+  CONFIG_SERVER_SCHEMES,
+  defaultPortForScheme,
+  parseConfigServerUrl,
+} from 'easytier-frontend-lib'
 import { computed, onMounted, ref, watch } from 'vue'
 import { loadFileLogLevel } from '~/composables/mode'
 
@@ -32,8 +40,115 @@ const configServerUrl = computed({
   },
   set: (value: string) => {
     if (model.value.mode === 'normal' || model.value.mode === 'service')
-      model.value.config_server_url = value
+      model.value.config_server_url = value || undefined
   },
+})
+
+const csScheme = ref<ConfigServerScheme>(CONFIG_SERVER_DEFAULT_SCHEME)
+const csHost = ref('')
+const csPort = ref('')
+const csToken = ref('')
+/** Prevent watch feedback when syncing URL ↔ form fields. */
+const csSyncing = ref(false)
+
+const configServerSchemeOptions = computed(() => {
+  const options = CONFIG_SERVER_SCHEMES.map(value => ({
+    label: t(`config-server.scheme_${value}`),
+    value,
+  }))
+  // Keep showing legacy udp/tcp only when an existing saved URL still uses them.
+  if ((csScheme.value === 'udp' || csScheme.value === 'tcp')
+    && !options.some(o => o.value === csScheme.value)) {
+    options.push({
+      label: t(`config-server.scheme_${csScheme.value}`),
+      value: csScheme.value,
+    })
+  }
+  return options
+})
+
+const configServerPortPlaceholder = computed(() => {
+  const def = defaultPortForScheme(csScheme.value)
+  return def == null
+    ? t('config-server.port_placeholder_wss')
+    : t('config-server.port_placeholder', { port: def })
+})
+
+function applyPartsToForm(url: string) {
+  const parts = parseConfigServerUrl(url)
+  csSyncing.value = true
+  try {
+    if (!parts) {
+      csScheme.value = CONFIG_SERVER_DEFAULT_SCHEME
+      csHost.value = ''
+      csPort.value = ''
+      csToken.value = ''
+      return
+    }
+    csScheme.value = parts.scheme
+    csHost.value = parts.host
+    csPort.value = parts.port
+    csToken.value = parts.token
+  }
+  finally {
+    csSyncing.value = false
+  }
+}
+
+function rebuildConfigServerUrlFromForm() {
+  if (csSyncing.value)
+    return
+  if (!csHost.value.trim() && !csToken.value.trim()) {
+    configServerUrl.value = ''
+    return
+  }
+  const built = buildConfigServerUrl({
+    scheme: csScheme.value,
+    host: csHost.value,
+    port: csPort.value,
+    token: csToken.value,
+  })
+  // Clear the stored URL when fields are only partially filled, so saving
+  // never keeps the previous (stale) endpoint.
+  configServerUrl.value = built ?? ''
+}
+
+function onConfigServerHostBlur() {
+  const raw = csHost.value.trim()
+  if (!raw.includes('://'))
+    return
+  const parts = parseConfigServerUrl(raw)
+  if (!parts)
+    return
+  csSyncing.value = true
+  try {
+    csScheme.value = parts.scheme
+    csHost.value = parts.host
+    csPort.value = parts.port
+    csToken.value = parts.token || csToken.value
+  }
+  finally {
+    csSyncing.value = false
+  }
+  rebuildConfigServerUrlFromForm()
+}
+
+watch(configServerUrl, (url) => {
+  if (csSyncing.value)
+    return
+  const built = buildConfigServerUrl({
+    scheme: csScheme.value,
+    host: csHost.value,
+    port: csPort.value,
+    token: csToken.value,
+  })
+  if ((built || '') === (url || ''))
+    return
+  applyPartsToForm(url || '')
+}, { immediate: true })
+
+watch([csScheme, csHost, csPort, csToken], () => {
+  rebuildConfigServerUrlFromForm()
 })
 
 const configServerSecureMode = computed({
@@ -344,11 +459,50 @@ watch(() => model.value.mode, async (newMode, oldMode) => {
         {{ configServerConnectingDetail }}
       </Message>
       <div class="flex flex-col gap-2">
-        <label for="config-server-url">{{ t('config-server.address') }}</label>
-        <InputText
-          id="config-server-url" v-model="configServerUrl" class="w-full"
-          :placeholder="t('config-server.address_placeholder')"
-        />
+        <div class="flex items-center gap-2 flex-wrap">
+          <label for="config-server-scheme" class="shrink-0">{{ t('config-server.scheme') }}</label>
+          <Select
+            id="config-server-scheme"
+            v-model="csScheme"
+            :options="configServerSchemeOptions"
+            option-label="label"
+            option-value="value"
+            class="w-36"
+          />
+        </div>
+        <div class="flex items-center gap-2">
+          <label for="config-server-host" class="shrink-0 w-14">{{ t('config-server.host') }}</label>
+          <InputText
+            id="config-server-host"
+            v-model="csHost"
+            class="flex-1"
+            :placeholder="t('config-server.host_placeholder')"
+            @blur="onConfigServerHostBlur"
+          />
+        </div>
+        <div class="flex items-center gap-2">
+          <label for="config-server-port" class="shrink-0 w-14">{{ t('config-server.port') }}</label>
+          <InputText
+            id="config-server-port"
+            v-model="csPort"
+            class="flex-1"
+            inputmode="numeric"
+            :placeholder="configServerPortPlaceholder"
+          />
+        </div>
+        <div class="flex items-center gap-2">
+          <label for="config-server-token" class="shrink-0 w-14">{{ t('config-server.token') }}</label>
+          <InputText
+            id="config-server-token"
+            v-model="csToken"
+            class="flex-1"
+            :placeholder="t('config-server.token_placeholder')"
+          />
+        </div>
+        <p v-if="configServerUrl" class="et-meta m-0 break-all">
+          <span class="opacity-70">{{ t('config-server.url_preview') }}</span>
+          <code class="et-code text-xs">{{ configServerUrl }}</code>
+        </p>
       </div>
       <div class="flex items-center gap-2">
         <Checkbox id="config-server-secure" v-model="configServerSecureMode" binary />

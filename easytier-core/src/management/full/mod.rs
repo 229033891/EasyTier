@@ -63,8 +63,10 @@ pub use process_rpc::{
 #[cfg(target_os = "wasi")]
 pub(crate) use web_client::WebClientBackend;
 pub use web_client::{
-    ConfigServerDialOutcome, ConfigServerEndpoint, WebClient, WebClientConfig,
+    CONFIG_SERVER_DEFAULT_PORT, CONFIG_SERVER_WS_PATH_PREFIX, ConfigServerDialOutcome,
+    ConfigServerEndpoint, WebClient, WebClientConfig, build_config_server_url,
     config_server_dial_candidates, dial_config_server_with_scheme_fallback,
+    normalize_config_server_input,
 };
 
 #[cfg(feature = "management")]

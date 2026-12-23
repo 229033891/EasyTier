@@ -80,11 +80,35 @@ parse_config_server_url '"tcp://[2001:db8::2]:22020/my.token"'
 assert_eq "$CS_HOST" "2001:db8::2" "quoted IPv6 host"
 assert_eq "$CS_TOKEN" "my.token" "quoted token"
 
+parse_config_server_url 'wss://et.example.com/__et_ws/admin'
+assert_eq "$CS_SCHEME" "wss" "parse wss scheme"
+assert_eq "$CS_HOST" "et.example.com" "parse wss host"
+assert_eq "$CS_PORT" "" "parse wss implicit port"
+assert_eq "$CS_TOKEN" "admin" "parse wss token after __et_ws prefix"
+
+parse_config_server_url 'ws://127.0.0.1:22020/__et_ws/my-token'
+assert_eq "$CS_PORT" "22020" "parse ws port"
+assert_eq "$CS_TOKEN" "my-token" "parse ws token after __et_ws prefix"
+
 assert_eq "$(build_config_server_url udp 2001:db8::1 22020 admin)" \
   "udp://[2001:db8::1]:22020/admin" "build IPv6 URL"
 assert_eq "$(build_config_server_url 'udp,tcp' example.com 22020 admin)" \
   "udp://example.com:22020/admin" "build from listen list"
+assert_eq "$(build_config_server_url wss et.example.com 443 admin)" \
+  "wss://et.example.com/__et_ws/admin" "build wss URL omits 443"
+assert_eq "$(build_config_server_url wss et.example.com 8443 admin)" \
+  "wss://et.example.com:8443/__et_ws/admin" "build wss URL explicit port"
+assert_eq "$(build_config_server_url ws 127.0.0.1 22020 admin)" \
+  "ws://127.0.0.1:22020/__et_ws/admin" "build ws URL"
+assert_eq "$(build_config_server_url ws '[2001:db8::1]' 22020 admin)" \
+  "ws://[2001:db8::1]:22020/__et_ws/admin" "build ws URL bracketed IPv6"
+API_PORT=22020
+NGINX_HTTPS_PROXY=no
+assert_eq "$(build_config_server_url 'api-ws' example.com 22020 admin)" \
+  "ws://example.com:22020/__et_ws/admin" "build api-ws client URL"
 assert_eq "$(primary_config_scheme 'tcp,ws')" "tcp" "primary scheme"
+assert_eq "$(primary_config_scheme 'udp,api-ws')" "udp" "primary skips api-ws"
+assert_eq "$(primary_config_scheme 'api-ws')" "" "api-ws-only has no dial scheme"
 
 validate_config_token admin || { echo "[fail] validate admin" >&2; fail=1; }
 if validate_config_token 'bad token'; then
@@ -124,16 +148,27 @@ HELPERS_FW="$(awk '
 ' "$TARGET")"
 eval "$HELPERS_FW"
 CONFIG_PORT=22020
+API_PORT=22020
 CONFIG_PROTOCOL='udp,tcp'
 parse_config_protocol_needs
 assert_eq "$NEED_CONFIG_UDP" "1" "udp,tcp needs udp"
 assert_eq "$NEED_CONFIG_TCP" "1" "udp,tcp needs tcp"
-assert_eq "$(format_config_firewall_ports)" "UDP 22020、TCP 22020" "udp,tcp firewall hint"
+assert_eq "$(format_config_firewall_ports)" "UDP 22020, TCP 22020" "udp,tcp firewall hint"
 CONFIG_PROTOCOL='udp'
 parse_config_protocol_needs
 assert_eq "$NEED_CONFIG_UDP" "1" "udp-only needs udp"
 assert_eq "$NEED_CONFIG_TCP" "0" "udp-only no tcp"
 assert_eq "$(format_config_firewall_ports)" "UDP 22020" "udp-only firewall hint"
+CONFIG_PROTOCOL='udp,api-ws'
+parse_config_protocol_needs
+assert_eq "$NEED_CONFIG_UDP" "1" "udp,api-ws needs udp"
+assert_eq "$NEED_CONFIG_TCP" "0" "udp,api-ws no config TCP"
+assert_eq "$(format_config_firewall_ports)" "UDP 22020" "udp,api-ws firewall hint"
+CONFIG_PROTOCOL='api-ws'
+parse_config_protocol_needs
+assert_eq "$NEED_CONFIG_UDP" "0" "api-ws-only no udp"
+assert_eq "$NEED_CONFIG_TCP" "0" "api-ws-only no config TCP"
+assert_eq "$(format_config_firewall_ports)" "api-ws via API TCP 22020（或 Nginx 443）" "api-ws-only firewall hint"
 
 # log/warn 必须走 stderr，避免 $(get_latest_release_tag) 等命令替换污染 stdout
 echo "[check] log/warn stderr"

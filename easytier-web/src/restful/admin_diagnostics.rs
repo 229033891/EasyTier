@@ -197,10 +197,42 @@ fn normalize_protocol_list(spec: &str) -> Vec<String> {
         .split(',')
         .map(|p| p.trim().to_ascii_lowercase())
         .filter(|p| !p.is_empty())
+        .map(|p| match p.as_str() {
+            // `api-ws` is realized as a `ws` listener on the API HTTP listener.
+            "api-ws" | "api_ws" => "ws".to_string(),
+            _ => p,
+        })
         .collect();
     parts.sort();
     parts.dedup();
     parts
+}
+
+/// Ports that must be bound for the configured protocol spec.
+///
+/// `api-ws` binds the API HTTP port (parsed from `api_listen`); every other
+/// protocol binds `config_server_port`.
+fn expected_config_server_ports(intent: &RuntimeIntentSnapshot) -> Vec<u16> {
+    let api_port = intent
+        .api_listen
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.trim().parse::<u16>().ok());
+    let mut ports = Vec::new();
+    for part in intent.config_server_protocol.split(',') {
+        match part.trim().to_ascii_lowercase().as_str() {
+            "" => {}
+            "api-ws" | "api_ws" => {
+                if let Some(port) = api_port {
+                    ports.push(port);
+                }
+            }
+            _ => ports.push(intent.config_server_port),
+        }
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    ports
 }
 
 fn join_list(parts: &[String]) -> String {
@@ -305,7 +337,16 @@ async fn build_diagnostics(state: &DiagnosticsState) -> SystemDiagnosticsRespons
         ));
     }
 
-    let expected_port = intent.config_server_port.to_string();
+    let expected_ports = expected_config_server_ports(intent);
+    let expected_port = if expected_ports.is_empty() {
+        "none".to_string()
+    } else {
+        expected_ports
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
     let actual_ports = if listening_ports.is_empty() {
         "none".to_string()
     } else {
@@ -315,7 +356,11 @@ async fn build_diagnostics(state: &DiagnosticsState) -> SystemDiagnosticsRespons
             .collect::<Vec<_>>()
             .join(",")
     };
-    if listening_ports.contains(&intent.config_server_port) {
+    if !expected_ports.is_empty()
+        && expected_ports
+            .iter()
+            .all(|port| listening_ports.contains(port))
+    {
         checks.push(check_pass(
             "config_server_port",
             &expected_port,
@@ -1017,6 +1062,43 @@ mod tests {
     fn join_list_empty_is_language_neutral_none_token() {
         assert_eq!(join_list(&[]), "none");
         assert_eq!(join_list(&["udp".into(), "tcp".into()]), "udp,tcp");
+    }
+
+    fn intent_with_protocol(spec: &str, api_listen: &str) -> RuntimeIntentSnapshot {
+        RuntimeIntentSnapshot {
+            version: "test".to_string(),
+            api_listen: api_listen.to_string(),
+            config_server_port: 22020,
+            config_server_protocol: spec.to_string(),
+            heartbeat_min_response_ms: 3500,
+            heartbeat_timeout_ms: 15000,
+            db_path: "et.db".to_string(),
+            console_log_level: None,
+            file_log_dir: None,
+            webhook_configured: false,
+            oidc_configured: false,
+        }
+    }
+
+    #[test]
+    fn api_ws_normalizes_to_ws_and_binds_api_port() {
+        assert_eq!(normalize_protocol_list("api-ws"), vec!["ws".to_string()]);
+        assert_eq!(
+            normalize_protocol_list("udp, api-ws"),
+            vec!["udp".to_string(), "ws".to_string()]
+        );
+
+        let api_ws = intent_with_protocol("api-ws", "127.0.0.1:22021");
+        assert_eq!(expected_config_server_ports(&api_ws), vec![22021]);
+
+        let udp_plus_api_ws = intent_with_protocol("udp,api-ws", "127.0.0.1:22021");
+        assert_eq!(
+            expected_config_server_ports(&udp_plus_api_ws),
+            vec![22020, 22021]
+        );
+
+        let legacy = intent_with_protocol("udp,tcp", "0.0.0.0:22020");
+        assert_eq!(expected_config_server_ports(&legacy), vec![22020]);
     }
 
     #[test]

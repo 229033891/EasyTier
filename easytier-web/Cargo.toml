@@ -19,7 +19,9 @@ async-trait.workspace = true
 
 maxminddb = "0.32"
 
-axum = { workspace = true, features = ["macros"] }
+axum = { workspace = true, features = ["macros", "ws"] }
+bytes.workspace = true
+futures.workspace = true
 axum-login = { version = "0.18" }
 password-auth = { version = "1.0.0" }
 md5 = "0.8.1"

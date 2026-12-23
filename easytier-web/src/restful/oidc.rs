@@ -241,7 +241,7 @@ impl OidcConfig {
         })?;
 
         let redirect_url = oidc_redirect_url
-            .ok_or_else(|| anyhow::anyhow!("--oidc-redirect-url is required when using OIDC authentication. The redirect URL must match exactly what is registered with your Identity Provider. Example: --oidc-redirect-url http://your-domain.com:11211/api/v1/auth/oidc/callback"))?;
+            .ok_or_else(|| anyhow::anyhow!("--oidc-redirect-url is required when using OIDC authentication. The redirect URL must match exactly what is registered with your Identity Provider. Example: --oidc-redirect-url http://your-domain.com:22020/api/v1/auth/oidc/callback"))?;
 
         let provider_metadata = Arc::new(provider_metadata);
         let redirect_url = RedirectUrl::new(redirect_url)?;

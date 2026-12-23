@@ -40,8 +40,8 @@ Client (--config-server udp|tcp|ws://host:22020/<token>)
 
 | 环节 | 关键行为 | 代码锚点（易漂移） |
 |------|----------|-------------------|
-| 拨号 | 配置 scheme 优先；失败后 `udp↔tcp` 降级（每候选约 9s） | `config_server_dial_candidates` / `dial_config_server_with_scheme_fallback`；`ConfigServerConnector`（native + WASI） |
-| 服务端监听 | 默认 `udp,tcp` 同端口 | `easytier-web/src/main.rs` `--config-server-protocol` |
+| 拨号 | 单一 URL 重试（已去掉 `udp↔tcp` 自动降级）；`ws/wss` 单段 path 自动补 `/__et_ws/` | `config_server_dial_candidates` / `dial_config_server_with_scheme_fallback`；`ConfigServerConnector`（native + WASI） |
+| 服务端监听 | 默认 `api-ws`（API `/__et_ws`，无 config UDP） | `easytier-web/src/main.rs` `--config-server-protocol` |
 | 重试退避 | 拨号失败指数退避；会话结束轻度升级（1→2→4→8s）+ 抖动，会话稳定运行 ≥15s 后计数清零 | `web_client_routine`：`next_backoff` / `session_end_reconnect_delay` / `note_session_end`（`STABLE_SESSION_UPTIME`） |
 | 会话索引 | **机器维度已是主索引**（`user_clients_map`）；`ClientInfo.previous_client_urls` 保留换端口旧 URL；`client_sessions` 仍按 `client_url` 键 | `storage.rs`；`ClientManager::get_session_by_machine_id` / `list_machine_by_user_id` |
 | 会话接管 | 按 `session_epoch` 单调接管，旧 epoch 不覆盖新 epoch | `storage.rs` `bind_managed_runtime_state` / `update_session_client` / `is_session_superseded` |

@@ -35,14 +35,15 @@ pub(crate) use full::register_web_client_rpc;
 pub use full::remote_client;
 #[cfg(feature = "web-client")]
 pub use full::{
-    ConfigFileStorage, ConfigPatchPersistence, ConfigServerDialOutcome, ConfigServerEndpoint,
+    CONFIG_SERVER_DEFAULT_PORT, CONFIG_SERVER_WS_PATH_PREFIX, ConfigFileStorage,
+    ConfigPatchPersistence, ConfigServerDialOutcome, ConfigServerEndpoint,
     ConfigServerStatusSnapshot, InstanceMutationHooks, InstanceMutationResult, ProcessManagement,
     ProcessManagementRpc, ReportNetworkConfigError, UnsupportedConfigFileStorage, WebClient,
-    WebClientConfig, apply_config_patch, clear_config_server_status, config_server_dial_candidates,
-    config_server_report_client, config_server_status, config_server_status_generation,
-    config_server_underlay_ips, config_source_from_rpc, config_source_to_rpc,
-    dial_config_server_with_scheme_fallback, gui_sync_message_for_error_code,
-    network_instance_running_info, notify_config_server_status_ui,
+    WebClientConfig, apply_config_patch, build_config_server_url, clear_config_server_status,
+    config_server_dial_candidates, config_server_report_client, config_server_status,
+    config_server_status_generation, config_server_underlay_ips, config_source_from_rpc,
+    config_source_to_rpc, dial_config_server_with_scheme_fallback, gui_sync_message_for_error_code,
+    network_instance_running_info, normalize_config_server_input, notify_config_server_status_ui,
     persist_active_managed_config_revision, report_via_process_client, set_host_dns_lookup,
     wait_config_server_status_changed,
 };

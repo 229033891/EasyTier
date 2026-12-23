@@ -36,11 +36,11 @@ curl -fsSL -o docker-compose.yml \
 
 **节点**启动前请确认：
 
-1. `docker-compose.yml` 里 `--config-server` / `ET_CONFIG_SERVER` 指向你的控制台（任选其一：`udp://et.example.com:22020/admin` 或 `tcp://et.example.com:22020/admin`；控制台默认 `--config-server-protocol=udp,tcp`）
+1. `docker-compose.yml` 里 `--config-server` / `ET_CONFIG_SERVER` 指向你的控制台（推荐 `wss://et.example.com/__et_ws/admin`；控制台默认 `--config-server-protocol=api-ws`）
 2. 节点 config 挂载路径与 compose 一致（飞牛现网多为 `/vol1/1000/docker/et/config`，按 NAS UID / 项目名修改）；`script/docker-up.sh` 会在启动前 `mkdir -p`
 3. 节点需要 **host 网络、特权、`/dev/net/tun`**（compose 已配置）
 
-**控制台**首次启动后浏览器访问：`http://<主机IP>:8080`；配置下发端口 **UDP 22020 与 TCP 22020** 均须可达（客户端 URL 任选一种协议）。
+**控制台**首次启动后浏览器访问：`http://<主机IP>:8080`；节点经反代用 `wss`，或直连控制台 API 口的 **`/__et_ws/<token>`**（api-ws）。
 
 ---
 

@@ -48,6 +48,7 @@ pub struct RestfulServer {
     oidc_config: oidc::OidcConfig,
     diagnostics: Arc<admin_diagnostics::DiagnosticsState>,
     web_router: Option<Router>,
+    config_server_ws: Option<crate::config_server_ws::ConfigServerWsState>,
 }
 
 pub use admin_diagnostics::{DiagnosticsState, RuntimeIntentSnapshot};
@@ -196,6 +197,7 @@ impl RestfulServer {
         oidc_config: oidc::OidcConfig,
         webhook_config: SharedWebhookConfig,
         diagnostics: Arc<admin_diagnostics::DiagnosticsState>,
+        config_server_ws: Option<crate::config_server_ws::ConfigServerWsState>,
     ) -> anyhow::Result<Self> {
         assert!(client_mgr.is_running());
 
@@ -208,6 +210,7 @@ impl RestfulServer {
             oidc_config,
             diagnostics,
             web_router,
+            config_server_ws,
         })
     }
 
@@ -567,6 +570,13 @@ impl RestfulServer {
             app = app.merge(internal_routes);
         }
 
+        // Node config channel on the same listener. Merged after the auth/session
+        // layers so it authenticates with the config token in the tunnel
+        // handshake rather than a browser session cookie.
+        if let Some(ws_state) = self.config_server_ws.take() {
+            app = app.merge(crate::config_server_ws::router(ws_state));
+        }
+
         #[cfg(feature = "embed")]
         let app = if let Some(web_router) = self.web_router.take() {
             app.merge(web_router)
@@ -575,7 +585,12 @@ impl RestfulServer {
         };
 
         let serve_task = AbortOnDropHandle::new(tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
         }));
 
         Ok((serve_task, delete_task))

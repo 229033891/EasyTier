@@ -1032,7 +1032,7 @@ web:
 
   config_tokens:
     create_title: 新建接入密钥
-    hint: 客户端填写单个地址，按网络选用 udp://主机:端口/密钥 或 tcp://主机:端口/密钥（服务端默认同时支持）。例如密钥为 admin → udp://127.0.0.1:22020/admin。可自定义或留空自动生成。用户名含空格等非法路径字符的老账号升级后会换成 et_ 开头的新密钥，需同步更新客户端 URL。（原称接入 Token）
+    hint: 客户端填写单个地址。推荐经 HTTPS 使用 wss://域名/__et_ws/密钥；本机/直连可用 ws://主机:22020/__et_ws/密钥（默认 api-ws）。例如密钥 admin → wss://et.example.com/__et_ws/admin。可自定义或留空自动生成。用户名含空格等非法路径字符的老账号升级后会换成 et_ 开头的新密钥，需同步更新客户端 URL。
     create: 创建
     create_success: 接入密钥已创建
     create_failed: 创建接入密钥失败
@@ -1364,13 +1364,24 @@ mode:
 config-server:
   title: 配置服务器
   address: 配置服务器地址
-  address_placeholder: 例如：udp://127.0.0.1:22020/admin 或 tcp://…
+  address_placeholder: 例如：wss://et.example.com/__et_ws/admin
+  scheme: 协议
+  scheme_wss: wss（推荐）
+  scheme_ws: ws（本机/直连）
+  scheme_udp: udp（旧，勿新选）
+  scheme_tcp: tcp（旧，勿新选）
+  host: 主机
+  host_placeholder: 域名或 IP（也可粘贴完整 URL）
+  port: 端口
+  port_placeholder: 默认 {port}
+  port_placeholder_wss: 默认 443（可留空）
+  token: 密钥
+  token_placeholder: 例如 admin
+  url_preview: "将连接："
   description: |
-    接入 Web 控制台（设备列表、远程下发配置）。填写单个地址（一次只能选一种协议）：
-    完整 URL：udp://127.0.0.1:22020/<密钥> 或 tcp://127.0.0.1:22020/<密钥>
-    新版服务端默认同时监听 UDP 与 TCP，请按网络环境选择；路径为接入密钥（原称接入 Token）
-    仅密钥：admin（使用官方服务器）
-    留空：不连接，仅在本机 GUI 管理
+    接入 Web 控制台（设备列表、远程下发配置）。填写协议、主机、端口与密钥即可；
+    选 wss/ws 时会自动加上 /__et_ws/<密钥>。推荐 wss（经 HTTPS）；本机调试用 ws。
+    主机栏也可粘贴完整 URL 自动拆分。全部留空则不连接，仅在本机 GUI 管理。
   secure_mode: 强制安全通道
   secure_mode_hint: 开启后要求配置服务器支持加密隧道；服务器不支持时会持续重试。
   service_hint: 由系统服务连接配置服务器；修改后保存将重启服务以使配置生效。

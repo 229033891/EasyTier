@@ -25,6 +25,7 @@ use easytier::tunnel::IpScheme;
 use mimalloc::MiMalloc;
 
 mod client_manager;
+mod config_server_ws;
 mod db;
 mod migrator;
 mod peer_history;
@@ -85,7 +86,7 @@ struct Cli {
         long,
         short='p',
         env = "ET_CONFIG_SERVER_PROTOCOL",
-        default_value = "udp,tcp",
+        default_value = "api-ws",
         help = t!("cli.config_server_protocol").to_string(),
     )]
     config_server_protocol: String,
@@ -94,7 +95,7 @@ struct Cli {
         long,
         short='a',
         env = "ET_API_SERVER_PORT",
-        default_value = "11211",
+        default_value = "22020",
         help = t!("cli.api_server_port").to_string(),
     )]
     api_server_port: u16,
@@ -369,35 +370,69 @@ pub fn get_listener_by_url(
     })
 }
 
-/// Parse `--config-server-protocol`, e.g. `udp`, `tcp`, `ws`, or `udp,tcp`.
-fn parse_config_server_protocols(protocol: &str) -> Result<Vec<IpScheme>, Error> {
-    let mut schemes = Vec::new();
+/// Config-server listen protocol selected by `--config-server-protocol`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigServerProtocol {
+    Udp,
+    Tcp,
+    Ws,
+    /// WebSocket served on the API HTTP listener at `/__et_ws/<token>`.
+    /// Opens no extra config-server port.
+    ApiWs,
+}
+
+/// Parse `--config-server-protocol`, e.g. `udp`, `tcp`, `ws`, `api-ws`, or `udp,tcp`.
+///
+/// Matching is case-insensitive. `api-ws` and `api_ws` are both accepted
+/// (same aliases as admin diagnostics).
+fn parse_config_server_protocols(protocol: &str) -> Result<Vec<ConfigServerProtocol>, Error> {
+    let mut protocols = Vec::new();
     for part in protocol.split(',') {
-        let part = part.trim();
+        let part = part.trim().to_ascii_lowercase();
         if part.is_empty() {
             continue;
         }
-        let scheme: IpScheme = part
-            .parse()
-            .map_err(|_| Error::InvalidUrl(part.to_string()))?;
-        if !matches!(scheme, IpScheme::Udp | IpScheme::Tcp | IpScheme::Ws) {
-            return Err(Error::InvalidUrl(part.to_string()));
-        }
-        if !schemes.contains(&scheme) {
-            schemes.push(scheme);
+        let parsed = match part.as_str() {
+            "udp" => ConfigServerProtocol::Udp,
+            "tcp" => ConfigServerProtocol::Tcp,
+            "ws" => ConfigServerProtocol::Ws,
+            "api-ws" | "api_ws" => ConfigServerProtocol::ApiWs,
+            _ => return Err(Error::InvalidUrl(part.to_string())),
+        };
+        if !protocols.contains(&parsed) {
+            protocols.push(parsed);
         }
     }
-    if schemes.is_empty() {
+    if protocols.is_empty() {
         return Err(Error::InvalidUrl(protocol.to_string()));
     }
-    // TCP and WS both bind a TCP port; sharing one port will fail.
-    if schemes.contains(&IpScheme::Tcp) && schemes.contains(&IpScheme::Ws) {
+    // TCP and WS both bind the config-server TCP port; sharing one port will fail.
+    if protocols.contains(&ConfigServerProtocol::Tcp)
+        && protocols.contains(&ConfigServerProtocol::Ws)
+    {
         return Err(Error::InvalidUrl(
             "tcp and ws cannot share the same config-server port; pick one or use separate ports"
                 .to_string(),
         ));
     }
-    Ok(schemes)
+    Ok(protocols)
+}
+
+/// `tcp`/`ws` bind `--config-server-port`; the API listener binds `--api-server-port`.
+/// Both are TCP listeners, so they collide whenever the port numbers are equal.
+fn validate_config_server_port_overlap(
+    protocols: &[ConfigServerProtocol],
+    config_port: u16,
+    api_port: u16,
+) -> Result<(), Error> {
+    let binds_config_tcp = protocols.contains(&ConfigServerProtocol::Tcp)
+        || protocols.contains(&ConfigServerProtocol::Ws);
+    if binds_config_tcp && config_port == api_port {
+        return Err(Error::InvalidUrl(format!(
+            "tcp/ws config-server port ({config_port}) collides with --api-server-port ({api_port}); use different ports, drop tcp/ws, or use api-ws (which shares the API listener)"
+        )));
+    }
+    Ok(())
 }
 
 async fn get_dual_stack_listener(
@@ -437,16 +472,37 @@ async fn add_config_server_listeners(
     mgr: &mut client_manager::ClientManager,
     protocol_spec: &str,
     port: u16,
-) -> Result<(), Error> {
-    let schemes = parse_config_server_protocols(protocol_spec)?;
+    api_listen_addr: std::net::SocketAddr,
+) -> Result<Option<config_server_ws::ConfigServerWsState>, Error> {
+    let protocols = parse_config_server_protocols(protocol_spec)?;
+    validate_config_server_port_overlap(&protocols, port, api_listen_addr.port())?;
     let mut added = 0usize;
+    let mut embedded_ws = None;
 
-    for scheme in schemes {
-        let protocol = match scheme {
-            IpScheme::Udp => "udp",
-            IpScheme::Tcp => "tcp",
-            IpScheme::Ws => "ws",
-            _ => continue,
+    for protocol in protocols {
+        let protocol = match protocol {
+            ConfigServerProtocol::Udp => "udp",
+            ConfigServerProtocol::Tcp => "tcp",
+            ConfigServerProtocol::Ws => "ws",
+            ConfigServerProtocol::ApiWs => {
+                // Served by the API HTTP listener; no separate socket is bound.
+                let local_url: url::Url = format!("ws://{api_listen_addr}")
+                    .parse()
+                    .map_err(|e| Error::InvalidUrl(format!("invalid api listen address: {e}")))?;
+                let (listener, state) = config_server_ws::EmbeddedWsListener::new(local_url);
+                let url = mgr
+                    .add_listener(listener)
+                    .await
+                    .map_err(|e| Error::InvalidUrl(format!("listen api-ws failed: {e}")))?;
+                tracing::info!(
+                    %url,
+                    path = config_server_ws::EMBEDDED_WS_PATH_PREFIX,
+                    "config-server listener started on api server"
+                );
+                embedded_ws = Some(state);
+                added += 1;
+                continue;
+            }
         };
         let (v6_listener, v4_listener) = get_dual_stack_listener(protocol, port).await?;
         let mut scheme_added = 0usize;
@@ -479,7 +535,7 @@ async fn add_config_server_listeners(
             "Listen to both IPv4 and IPv6 failed for all config-server protocols".to_string(),
         ));
     }
-    Ok(())
+    Ok(embedded_ws)
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
@@ -618,10 +674,12 @@ async fn main() {
         feature_flags.clone(),
         webhook_config.clone(),
     );
-    add_config_server_listeners(
+    let api_listen_addr = std::net::SocketAddr::new(cli.api_server_addr, cli.api_server_port);
+    let config_server_ws = add_config_server_listeners(
         &mut mgr,
         &cli.config_server_protocol,
         cli.config_server_port,
+        api_listen_addr,
     )
     .await
     .unwrap_or_else(|e| panic!("Failed to start config-server listeners: {e}"));
@@ -693,7 +751,7 @@ async fn main() {
     });
 
     let _restful_server_tasks = restful::RestfulServer::new(
-        std::net::SocketAddr::new(cli.api_server_addr, cli.api_server_port),
+        api_listen_addr,
         mgr.clone(),
         db,
         web_router_restful,
@@ -701,6 +759,7 @@ async fn main() {
         oidc_config,
         webhook_config,
         diagnostics,
+        config_server_ws,
     )
     .await
     .unwrap()
@@ -781,5 +840,71 @@ mod file_log_resolve_tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(".easytier-log-probe-999-1"), b"stale").unwrap();
         assert!(probe_writable(tmp.path()).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod config_protocol_tests {
+    use super::*;
+
+    #[test]
+    fn parse_accepts_api_ws_and_legacy_protocols() {
+        assert_eq!(
+            parse_config_server_protocols("api-ws").unwrap(),
+            vec![ConfigServerProtocol::ApiWs]
+        );
+        assert_eq!(
+            parse_config_server_protocols("api_ws").unwrap(),
+            vec![ConfigServerProtocol::ApiWs]
+        );
+        assert_eq!(
+            parse_config_server_protocols("UDP, API-WS").unwrap(),
+            vec![ConfigServerProtocol::Udp, ConfigServerProtocol::ApiWs]
+        );
+        assert_eq!(
+            parse_config_server_protocols("udp,tcp").unwrap(),
+            vec![ConfigServerProtocol::Udp, ConfigServerProtocol::Tcp]
+        );
+        // `tcp` + `api-ws` bind different ports, so they may coexist.
+        assert_eq!(
+            parse_config_server_protocols("tcp,api-ws").unwrap(),
+            vec![ConfigServerProtocol::Tcp, ConfigServerProtocol::ApiWs]
+        );
+        // Duplicate tokens are collapsed.
+        assert_eq!(
+            parse_config_server_protocols("api-ws,api_ws").unwrap(),
+            vec![ConfigServerProtocol::ApiWs]
+        );
+    }
+
+    #[test]
+    fn parse_rejects_invalid_specs() {
+        assert!(parse_config_server_protocols("tcp,ws").is_err());
+        assert!(parse_config_server_protocols("wss").is_err());
+        assert!(parse_config_server_protocols("").is_err());
+        assert!(parse_config_server_protocols(" , ").is_err());
+    }
+
+    #[test]
+    fn rejects_tcp_or_ws_when_config_port_collides_with_api_port() {
+        let tcp = parse_config_server_protocols("tcp").unwrap();
+        assert!(validate_config_server_port_overlap(&tcp, 22020, 22020).is_err());
+        assert!(validate_config_server_port_overlap(&tcp, 22021, 22020).is_ok());
+
+        let ws = parse_config_server_protocols("ws").unwrap();
+        assert!(validate_config_server_port_overlap(&ws, 22020, 22020).is_err());
+
+        let tcp_api_ws = parse_config_server_protocols("tcp,api-ws").unwrap();
+        assert!(validate_config_server_port_overlap(&tcp_api_ws, 22021, 22021).is_err());
+        assert!(validate_config_server_port_overlap(&tcp_api_ws, 22020, 22021).is_ok());
+
+        let ws_api_ws = parse_config_server_protocols("ws,api-ws").unwrap();
+        assert!(validate_config_server_port_overlap(&ws_api_ws, 22020, 22020).is_err());
+
+        // UDP shares a port number with API TCP safely (different transport).
+        let udp_api_ws = parse_config_server_protocols("udp,api-ws").unwrap();
+        assert!(validate_config_server_port_overlap(&udp_api_ws, 22020, 22020).is_ok());
+        let api_ws = parse_config_server_protocols("api-ws").unwrap();
+        assert!(validate_config_server_port_overlap(&api_ws, 22020, 22020).is_ok());
     }
 }

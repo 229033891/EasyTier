@@ -35,7 +35,8 @@ services:
     environment:
       TZ: Asia/Shanghai
       # 按需修改（也可直接改 command）
-      ET_CONFIG_SERVER: udp://et.scmec.vip:22020/admin
+      # 控制台默认 api-ws：经 HTTPS 用 wss（按需改域名/token）
+      ET_CONFIG_SERVER: wss://et.scmec.vip/__et_ws/admin
       ET_SECURE_MODE: "true"
     devices:
       - /dev/net/tun:/dev/net/tun
@@ -49,7 +50,7 @@ services:
       - --config-dir
       - /config
       - --config-server
-      - udp://et.scmec.vip:22020/admin
+      - wss://et.scmec.vip/__et_ws/admin
       - --secure-mode
 
   # 可选：本机自托管控制台（默认不启动）
@@ -66,12 +67,11 @@ services:
       # Persist rolling warn+ logs with the data volume (default would be ./logs in cwd)
       - --file-log-dir=/app/data/logs
       - --config-server-port=22020
-      - --config-server-protocol=udp,tcp
-      # embed 模式下 API + 静态页同端口（勿写 easytier-web-embed，Linux 下大小写敏感）
+      # WebSocket on API port /__et_ws（勿写独立 tcp/ws，会与 API 抢口）
+      - --config-server-protocol=api-ws
+      # embed 模式下 API + 静态页 + api-ws 同端口（勿写 easytier-web-embed，Linux 下大小写敏感）
       - --api-server-port=8080
     ports:
-      - "22020:22020/udp"
-      - "22020:22020/tcp"
       - "8080:8080"
     volumes:
       - ./et-console-data:/app/data

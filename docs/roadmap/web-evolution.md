@@ -34,8 +34,8 @@ EasyTier 产品家族内有两个可独立交付的组件：
 二者关系：
 
 ```text
-浏览器 / 静态前端  --(HTTP REST)---->  easytier-web :11211 (默认)
-easytier-core 节点 --(udp/tcp/ws)--->  easytier-web :22020 (默认配置服务器)
+浏览器 / 静态前端  --(HTTP REST)---->  easytier-web :22020 (默认 API + embed UI)
+easytier-core 节点 --(wss / ws)------>  easytier-web :22020 (默认 api-ws；路径 /__et_ws/<token>)
 ```
 
 说明：
@@ -65,7 +65,7 @@ easytier-core 节点 --(udp/tcp/ws)--->  easytier-web :22020 (默认配置服务
 
 ### 3.1 配置服务器（节点侧）
 
-- 默认监听与协议：`config_server_port`（默认 `22020`）、`config_server_protocol`（默认 `udp,tcp` 同端口双听；亦可 `ws` 等，注意 tcp 与 ws 不能共用同一端口）
+- 默认监听与协议：`api_server_port`（默认 `22020`）、`config_server_protocol`（默认 `api-ws`：API 口 `/__et_ws`；亦可显式 `udp`/`tcp`/`ws`，注意 tcp 与 ws 不能共用同一 config 端口，且与 API 同端口时不能与 `api-ws` 并存）
 - 心跳：`HeartbeatRequest` / `HeartbeatResponse` 字段语义与节奏约定
 - Web / 管理相关 RPC：`WebClientService` 等现有调用语义
 - 隧道与安全相关行为：现有 listener / tunnel / web_security 约定
@@ -167,8 +167,7 @@ easytier-core 节点 --(udp/tcp/ws)--->  easytier-web :22020 (默认配置服务
 
 常用端口（默认，可配置）：
 
-- 配置服务器：`22020`
-- API：`11211`
+- API + api-ws：`22020`（TCP）
 - 可选独立 web 静态端口（embed 且拆端口时）
 
 ### 5.2 独立升级步骤（原则）

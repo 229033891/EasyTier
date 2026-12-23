@@ -34,6 +34,7 @@ import {
     shouldSuppressSyncedOverwriteToast,
 } from './modules/managedConfigSyncTip';
 import { normalizeLoggerLevel, loggerLevelToRpc } from './modules/logging';
+import * as ConfigServerUrl from './modules/configServerUrl';
 
 export default {
     install: (app: App): void => {
@@ -97,6 +98,7 @@ export {
     shouldSuppressSyncedOverwriteToast,
     normalizeLoggerLevel,
     loggerLevelToRpc,
+    ConfigServerUrl,
     tooltipDirective,
     tooltipDefaults,
     normalizeTooltipValue,
@@ -107,3 +109,17 @@ export {
 
 export type { LogFileInfo, LoggerLevelState, LoggingSettingsApi } from './modules/logging';
 export type { ToastLifeKind, ToastRepeatGate } from './modules/toast';
+export type {
+    ConfigServerScheme,
+    ConfigServerUrlParts,
+} from './modules/configServerUrl';
+export {
+    CONFIG_SERVER_DEFAULT_PORT,
+    CONFIG_SERVER_DEFAULT_SCHEME,
+    CONFIG_SERVER_SCHEMES,
+    CONFIG_SERVER_WS_PATH_PREFIX,
+    buildConfigServerUrl,
+    defaultPortForScheme,
+    normalizeConfigServerUrl,
+    parseConfigServerUrl,
+} from './modules/configServerUrl';

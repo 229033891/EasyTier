@@ -71,14 +71,13 @@ sudo bash script/install.sh install --mode core --auto --enable-nat --nat-wan et
 
 | 端口 | 协议 | 用途 |
 |------|------|------|
-| 22020 | TCP | Web 控制台 / API（本机，或经 Nginx 反代）；默认也监听配置下发 TCP |
-| 22020 | UDP | 配置下发（Client 直连；默认与 TCP 同时开启） |
-| 443 | TCP | Web 控制台（Nginx HTTPS 反代时对外） |
+| 22020 | TCP | Web 控制台 / API（本机，或经 Nginx 反代）；默认 `api-ws` 同口提供 `/__et_ws/<token>` |
+| 443 | TCP | Web 控制台 + `wss` 配置下发（Nginx HTTPS 反代时对外） |
 | 11010 | UDP/TCP | 节点 P2P 组网 |
 | 11011 | UDP/TCP | WireGuard / WebSocket（本机节点或 core 默认 listeners） |
 | 11012 | TCP | WebSocket Secure（本机节点或 core 默认 listeners） |
 
-防火墙放行会按 `CONFIG_PROTOCOL`（支持 `udp,tcp` 等多协议）分别开放配置下发端口；本机节点 / core 时额外放行 11011、11012。
+防火墙：默认 `api-ws` 不另开 config UDP；经 Nginx 时对外放行 443 即可。本机节点 / core 时额外放行 11011、11012。
 
 ### 控制台文件日志（server 模式）
 
@@ -93,7 +92,7 @@ sudo bash script/install.sh install --mode core --auto --enable-nat --nat-wan et
 
 systemd / 脚本安装时请确认 unit 的 `WorkingDirectory`（或显式传绝对 `--file-log-dir`），否则相对 `logs/` 可能落在意外路径。Docker Compose 见 [`docker-compose-deploy.md`](./docker-compose-deploy.md)（已挂 `/app/data/logs`）。设计细节：[`../roadmap/web-console-log-persistence.md`](../roadmap/web-console-log-persistence.md)。
 
-服务端默认 `--config-server-protocol udp,tcp`（双协议监听）。Client 连接时**任选其一**写入 URL，例如 `udp://host:22020/<token>` 或 `tcp://host:22020/<token>`（按网络环境选择，客户端不会自动切换）。
+服务端默认 `--config-server-protocol api-ws`（API 口 `/__et_ws/<token>`，无独立 config UDP）。Client 使用 `wss://host/__et_ws/<token>`（经 Nginx 443）或本机 `ws://127.0.0.1:22020/__et_ws/<token>`。
 
 安装时可选择 **Nginx HTTPS 443 反代**（脚本仅配置 EasyTier `--api-host` 与防火墙，
 **不自动生成 Nginx 配置**）。须手动部署 Nginx，例如：

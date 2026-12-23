@@ -218,7 +218,6 @@ where
     S: VirtualTcpSocket,
 {
     let peer_addr = stream.peer_addr()?;
-    let mut remote_url = socket_url(local_url.scheme(), peer_addr);
     let stream = if is_wss(&local_url)? {
         init_crypto_provider();
         let (certificates, private_key) = get_insecure_tls_cert();
@@ -238,17 +237,40 @@ where
         .await
         .map_err(websocket_error)?;
 
-    if trusted_proxy_contains(peer_addr.ip())
-        && let Some(forwarded) = request
+    let remote_url = resolve_ws_remote_url(local_url.scheme(), peer_addr, |name| {
+        request
             .headers()
-            .get("Forwarded")
+            .get(name)
             .and_then(|value| value.to_str().ok())
+    })?;
+
+    let (write, read) = stream.split();
+    let info = ws_tunnel_info(&local_url, remote_url);
+    Ok(Box::new(TunnelWrapper::new(
+        read.filter_map(map_from_ws_message),
+        WebSocketPacketSink::new(write),
+        Some(info),
+    )))
+}
+
+/// Resolve the remote peer URL for an accepted WebSocket tunnel.
+///
+/// Forwarded client addresses (`Forwarded` / `X-Forwarded-For`) are only
+/// honored when `peer_addr` is a trusted proxy; the proxy address itself is
+/// kept in the `proxy` query parameter.
+///
+/// `header` looks up a request header by name (case-insensitive).
+pub fn resolve_ws_remote_url<'a>(
+    scheme: &str,
+    peer_addr: SocketAddr,
+    header: impl Fn(&str) -> Option<&'a str>,
+) -> Result<url::Url, TunnelError> {
+    let mut remote_url = socket_url(scheme, peer_addr);
+    if trusted_proxy_contains(peer_addr.ip())
+        && let Some(forwarded) = header("Forwarded")
             .and_then(|value| ForwardedHeaderValue::from_forwarded(value).ok())
             .or_else(|| {
-                request
-                    .headers()
-                    .get("X-Forwarded-For")
-                    .and_then(|value| value.to_str().ok())
+                header("X-Forwarded-For")
                     .and_then(|value| ForwardedHeaderValue::from_x_forwarded_for(value).ok())
             })
         && let Some(ip) = forwarded.remotest_forwarded_for_ip()
@@ -260,20 +282,18 @@ where
             .query_pairs_mut()
             .append_pair("proxy", &peer_addr.to_string());
     }
+    Ok(remote_url)
+}
 
-    let (write, read) = stream.split();
+/// Build the [`TunnelInfo`] for an accepted WebSocket tunnel.
+pub fn ws_tunnel_info(local_url: &url::Url, remote_url: url::Url) -> TunnelInfo {
     let remote_url: crate::proto::common::Url = remote_url.into();
-    let info = TunnelInfo {
+    TunnelInfo {
         tunnel_type: local_url.scheme().to_owned(),
-        local_addr: Some(local_url.into()),
+        local_addr: Some(local_url.clone().into()),
         remote_addr: Some(remote_url.clone()),
         resolved_remote_addr: Some(remote_url),
-    };
-    Ok(Box::new(TunnelWrapper::new(
-        read.filter_map(map_from_ws_message),
-        WebSocketPacketSink::new(write),
-        Some(info),
-    )))
+    }
 }
 
 fn socket_url(scheme: &str, addr: SocketAddr) -> url::Url {
@@ -471,6 +491,27 @@ pub mod tests {
             .expect_err("send should fail");
         sink.close().await.expect_err("close should fail");
         assert!(sink.inner.close_called);
+    }
+
+    #[test]
+    fn remote_url_honors_forwarded_only_from_trusted_proxy() {
+        let proxy: SocketAddr = "127.0.0.1:25560".parse().unwrap();
+        let public: SocketAddr = "203.0.113.9:443".parse().unwrap();
+        let xff = |name: &str| (name == "X-Forwarded-For").then_some("203.0.113.5, 192.168.1.1");
+
+        let trusted = resolve_ws_remote_url("ws", proxy, xff).unwrap();
+        assert_eq!(trusted.host_str(), Some("203.0.113.5"));
+        let proxy_addr = trusted
+            .query_pairs()
+            .find(|(k, _)| k == "proxy")
+            .map(|(_, v)| v.into_owned())
+            .unwrap();
+        assert_eq!(proxy_addr, "127.0.0.1:25560");
+
+        // A direct (non-proxy) peer must not be able to spoof its address.
+        let direct = resolve_ws_remote_url("ws", public, xff).unwrap();
+        assert_eq!(direct.host_str(), Some("203.0.113.9"));
+        assert_eq!(direct.query(), None);
     }
 
     #[tokio::test]

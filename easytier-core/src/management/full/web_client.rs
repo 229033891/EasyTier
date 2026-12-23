@@ -47,8 +47,7 @@ const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 /// budgets (`SCHEME_FALLBACK_ATTEMPT_TIMEOUT` × 2) plus margin; progress is
 /// surfaced via `mark_connecting_detail`, not by starving the dialer.
 const SECURE_REDIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
-/// Per-candidate budget when `udp↔tcp` fallback runs inside one dialer call.
-/// Two attempts stay under [`CONNECT_TIMEOUT`] so the outer wrapper remains a net.
+/// Per-candidate dial budget inside one dialer call (single URL by default).
 const SCHEME_FALLBACK_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(9);
 const FEATURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const DEFAULT_HEARTBEAT_INTERVAL_MS: u32 = 3_500;
@@ -222,6 +221,12 @@ async fn connect_config_server(
         .map_err(|_| anyhow::anyhow!("config-server connection timed out after {timeout:?}"))?
 }
 
+/// Path prefix for config-server WebSocket on the API listener (`api-ws`).
+pub const CONFIG_SERVER_WS_PATH_PREFIX: &str = "__et_ws";
+
+/// Default UDP/TCP (and plain `ws`) config-server port — matches `easytier-web -c`.
+pub const CONFIG_SERVER_DEFAULT_PORT: u16 = 22020;
+
 /// Normalized config-server endpoint and authentication token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigServerEndpoint {
@@ -231,7 +236,8 @@ pub struct ConfigServerEndpoint {
 
 impl ConfigServerEndpoint {
     pub fn parse(input: &str, supports_scheme: impl FnOnce(&Url) -> bool) -> anyhow::Result<Self> {
-        let endpoint = Url::parse(input)
+        let normalized = normalize_config_server_input(input)?;
+        let endpoint = Url::parse(&normalized)
             .map_err(|error| anyhow::anyhow!("failed to parse config server URL: {error}"))?;
         if !supports_scheme(&endpoint) {
             anyhow::bail!("unsupported config server scheme: {}", endpoint.scheme());
@@ -265,19 +271,95 @@ impl ConfigServerEndpoint {
     }
 }
 
-/// Ordered dial URLs for config-server: configured scheme first, then udp↔tcp.
+/// Build a config-server URL from parts (`ws`/`wss` get `/__et_ws/<token>`).
+pub fn build_config_server_url(
+    scheme: &str,
+    host: &str,
+    port: Option<u16>,
+    token: &str,
+) -> anyhow::Result<Url> {
+    let scheme = scheme.trim().to_ascii_lowercase();
+    let host = host.trim();
+    let token = token.trim();
+    if host.is_empty() {
+        anyhow::bail!("empty config server host");
+    }
+    if token.is_empty() {
+        anyhow::bail!("empty token");
+    }
+    if !matches!(scheme.as_str(), "udp" | "tcp" | "ws" | "wss") {
+        anyhow::bail!("unsupported config server scheme: {scheme}");
+    }
+
+    let authority = match host.parse::<std::net::Ipv6Addr>() {
+        Ok(_) => match port {
+            Some(p) => format!("[{host}]:{p}"),
+            None => format!("[{host}]"),
+        },
+        Err(_) => match port {
+            Some(p) => format!("{host}:{p}"),
+            None => host.to_string(),
+        },
+    };
+    let path = match scheme.as_str() {
+        "ws" | "wss" => format!("/{CONFIG_SERVER_WS_PATH_PREFIX}/{token}"),
+        _ => format!("/{token}"),
+    };
+    Url::parse(&format!("{scheme}://{authority}{path}"))
+        .map_err(|error| anyhow::anyhow!("failed to build config server URL: {error}"))
+}
+
+/// Normalize a config-server URL string before dialing.
 ///
-/// When `preferred_scheme` matches a candidate (e.g. last successful fallback),
-/// that candidate is tried first to avoid re-paying the failing primary cost.
+/// For `ws`/`wss`, a single-segment path `/<token>` is rewritten to
+/// `/__et_ws/<token>` so clients can omit the API path prefix.
+pub fn normalize_config_server_input(input: &str) -> anyhow::Result<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("empty config server URL");
+    }
+    let mut url = Url::parse(trimmed)
+        .map_err(|error| anyhow::anyhow!("failed to parse config server URL: {error}"))?;
+    ensure_config_server_ws_path(&mut url);
+    Ok(url.into())
+}
+
+fn ensure_config_server_ws_path(url: &mut Url) {
+    if !matches!(url.scheme(), "ws" | "wss") {
+        return;
+    }
+    let segments: Vec<String> = url
+        .path_segments()
+        .map(|segments| {
+            segments
+                .filter(|segment| !segment.is_empty())
+                .map(|segment| segment.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    if segments.is_empty() {
+        return;
+    }
+    if segments.first().map(String::as_str) == Some(CONFIG_SERVER_WS_PATH_PREFIX) {
+        return;
+    }
+    // Only auto-prefix the common "URL ends with token" form.
+    if segments.len() != 1 {
+        return;
+    }
+    let token = &segments[0];
+    url.set_path(&format!("/{CONFIG_SERVER_WS_PATH_PREFIX}/{token}"));
+}
+
+/// Ordered dial URLs for config-server.
 ///
-/// `ws` / `wss` / `ring` and other schemes are left unchanged (no automatic rewrite).
+/// Console defaults are WebSocket-only (`api-ws`); there is no automatic
+/// scheme fallback (`udp`/`tcp` retries removed).
+///
+/// When `preferred_scheme` matches a candidate, that candidate is tried first
+/// (kept for sticky preference API compatibility; typically a single URL).
 pub fn config_server_dial_candidates(primary: &Url, preferred_scheme: Option<&str>) -> Vec<Url> {
     let mut urls = vec![primary.clone()];
-    if let Some(alternate) = config_server_scheme_alternate(primary)
-        && !urls.iter().any(|url| url == &alternate)
-    {
-        urls.push(alternate);
-    }
     if let Some(preferred) = preferred_scheme
         && let Some(index) = urls.iter().position(|url| url.scheme() == preferred)
     {
@@ -287,17 +369,6 @@ pub fn config_server_dial_candidates(primary: &Url, preferred_scheme: Option<&st
     urls
 }
 
-fn config_server_scheme_alternate(url: &Url) -> Option<Url> {
-    let scheme = match url.scheme() {
-        "udp" => "tcp",
-        "tcp" => "udp",
-        _ => return None,
-    };
-    let mut next = url.clone();
-    next.set_scheme(scheme).ok()?;
-    Some(next)
-}
-
 /// Dial result: tunnel plus the URL scheme that actually connected (for sticky preference).
 #[derive(Debug)]
 pub struct ConfigServerDialOutcome {
@@ -305,7 +376,7 @@ pub struct ConfigServerDialOutcome {
     pub connected_url: Url,
 }
 
-/// Dial `primary` (or sticky preferred scheme), then the udp↔tcp alternate on failure.
+/// Dial `primary` (sticky preferred scheme reorder only; no cross-scheme fallback).
 pub async fn dial_config_server_with_scheme_fallback<F, Fut>(
     primary: &Url,
     preferred_scheme: Option<&str>,
@@ -1592,7 +1663,21 @@ mod tests {
             ConfigServerEndpoint::parse("wss://example.com/team", |url| url.scheme() == "wss")
                 .unwrap();
         assert_eq!(endpoint.token(), "team");
-        assert_eq!(endpoint.connect_url().as_str(), "wss://example.com/team");
+        // Single-segment ws/wss paths gain /__et_ws/ automatically.
+        assert_eq!(
+            endpoint.connect_url().as_str(),
+            "wss://example.com/__et_ws/team"
+        );
+
+        let already = ConfigServerEndpoint::parse("wss://example.com/__et_ws/admin", |url| {
+            url.scheme() == "wss"
+        })
+        .unwrap();
+        assert_eq!(already.token(), "admin");
+        assert_eq!(
+            already.connect_url().as_str(),
+            "wss://example.com/__et_ws/admin"
+        );
 
         let error =
             ConfigServerEndpoint::parse("unknown://example.com/team", |_| false).unwrap_err();
@@ -1601,6 +1686,18 @@ mod tests {
                 .to_string()
                 .contains("unsupported config server scheme")
         );
+    }
+
+    #[test]
+    fn build_config_server_url_adds_ws_prefix() {
+        let wss = build_config_server_url("wss", "et.example.com", None, "admin").unwrap();
+        assert_eq!(wss.as_str(), "wss://et.example.com/__et_ws/admin");
+
+        let udp = build_config_server_url("udp", "127.0.0.1", Some(22020), "admin").unwrap();
+        assert_eq!(udp.as_str(), "udp://127.0.0.1:22020/admin");
+
+        let v6 = build_config_server_url("ws", "::1", Some(22020), "t").unwrap();
+        assert_eq!(v6.as_str(), "ws://[::1]:22020/__et_ws/t");
     }
 
     #[test]
@@ -1652,96 +1749,35 @@ mod tests {
     }
 
     #[test]
-    fn dial_candidates_add_udp_tcp_alternate_only() {
+    fn dial_candidates_are_single_scheme_without_fallback() {
         let udp: Url = "udp://example.com:22020".parse().unwrap();
-        let tcp: Url = "tcp://example.com:22020".parse().unwrap();
-        let ws: Url = "ws://example.com:22020/team".parse().unwrap();
+        let wss: Url = "wss://example.com/__et_ws/admin".parse().unwrap();
         let ring: Url = "ring://example.com/team".parse().unwrap();
 
+        assert_eq!(config_server_dial_candidates(&udp, None), vec![udp.clone()]);
+        assert_eq!(config_server_dial_candidates(&wss, None), vec![wss.clone()]);
         assert_eq!(
-            config_server_dial_candidates(&udp, None)
-                .iter()
-                .map(|u| u.scheme().to_owned())
-                .collect::<Vec<_>>(),
-            vec!["udp", "tcp"]
+            config_server_dial_candidates(&wss, Some("udp")),
+            vec![wss.clone()],
+            "sticky preference is ignored when no alternate candidate exists"
         );
-        assert_eq!(
-            config_server_dial_candidates(&tcp, None)
-                .iter()
-                .map(|u| u.scheme().to_owned())
-                .collect::<Vec<_>>(),
-            vec!["tcp", "udp"]
-        );
-        assert_eq!(
-            config_server_dial_candidates(&tcp, Some("udp"))
-                .iter()
-                .map(|u| u.scheme().to_owned())
-                .collect::<Vec<_>>(),
-            vec!["udp", "tcp"]
-        );
-        assert_eq!(config_server_dial_candidates(&ws, None), vec![ws]);
         assert_eq!(config_server_dial_candidates(&ring, None), vec![ring]);
     }
 
     #[tokio::test]
-    async fn scheme_fallback_dials_alternate_after_primary_fails() {
-        let primary: Url = "tcp://example.com:22020".parse().unwrap();
-        let tried = std::sync::Arc::new(StdMutex::new(Vec::new()));
-        let tried_for_dial = tried.clone();
-
-        let outcome = dial_config_server_with_scheme_fallback(&primary, None, |url| {
-            let tried = tried_for_dial.clone();
-            async move {
-                tried.lock().unwrap().push(url.scheme().to_owned());
-                if url.scheme() == "tcp" {
-                    anyhow::bail!("connection refused");
-                }
-                let (tunnel, _peer) = create_ring_tunnel_pair();
-                Ok(tunnel)
-            }
-        })
-        .await
-        .expect("udp fallback should succeed");
-
-        assert_eq!(outcome.connected_url.scheme(), "udp");
-        drop(outcome.tunnel);
-        assert_eq!(*tried.lock().unwrap(), vec!["tcp", "udp"]);
-    }
-
-    #[tokio::test]
-    async fn scheme_fallback_prefers_sticky_scheme_first() {
-        let primary: Url = "tcp://example.com:22020".parse().unwrap();
-        let tried = std::sync::Arc::new(StdMutex::new(Vec::new()));
-        let tried_for_dial = tried.clone();
-
-        let outcome = dial_config_server_with_scheme_fallback(&primary, Some("udp"), |url| {
-            let tried = tried_for_dial.clone();
-            async move {
-                tried.lock().unwrap().push(url.scheme().to_owned());
-                let (tunnel, _peer) = create_ring_tunnel_pair();
-                Ok(tunnel)
-            }
-        })
-        .await
-        .unwrap();
-
-        assert_eq!(outcome.connected_url.scheme(), "udp");
-        assert_eq!(*tried.lock().unwrap(), vec!["udp"]);
-    }
-
-    #[tokio::test]
-    async fn scheme_fallback_reports_all_candidate_errors() {
-        let primary: Url = "udp://example.com:22020".parse().unwrap();
-        let error = dial_config_server_with_scheme_fallback(&primary, None, |url| async move {
-            anyhow::bail!("{} unavailable", url.scheme())
+    async fn scheme_fallback_reports_single_candidate_error() {
+        let primary: Url = "wss://example.com/__et_ws/admin".parse().unwrap();
+        let error = dial_config_server_with_scheme_fallback(&primary, None, |_url| async move {
+            anyhow::bail!("wss unavailable")
         })
         .await
         .unwrap_err()
         .to_string();
 
-        assert!(error.contains("all dial candidates"));
-        assert!(error.contains("udp://"));
-        assert!(error.contains("tcp://"));
+        assert!(error.contains("all dial candidates") || error.contains("wss unavailable"));
+        assert!(error.contains("wss://"));
+        assert!(!error.contains("udp://"));
+        assert!(!error.contains("tcp://"));
     }
 
     #[test]

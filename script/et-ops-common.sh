@@ -30,12 +30,13 @@ GH_MIRRORS="${GH_MIRRORS:-https://ghfast.top/ https://mirror.ghproxy.com/}"
 GITHUB_API_LATEST="https://api.github.com/repos/${GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_LATEST="${RELEASES_PAGE}/latest"
 
-# 默认端口：Web/API 与配置下发共用 22020（TCP / UDP），节点 P2P 11010
+# 默认端口：Web/API（含 api-ws）22020/TCP；节点 P2P 11010
 API_PORT="${API_PORT:-22020}"
 CONFIG_PORT="${CONFIG_PORT:-22020}"
-# Server listen protocols (comma-separated). Matches easytier-web default `udp,tcp`.
+# Server listen protocols (comma-separated). Matches easytier-web default `api-ws`.
 # Client --config-server URL always uses a single scheme (see primary_config_scheme).
-CONFIG_PROTOCOL="${CONFIG_PROTOCOL:-udp,tcp}"
+# `api-ws` rides on the API HTTP port (/__et_ws/<token>); no config UDP by default.
+CONFIG_PROTOCOL="${CONFIG_PROTOCOL:-api-ws}"
 CORE_PORT="${CORE_PORT:-11010}"
 # core 默认 listeners 额外端口（wg/ws、wss）；与 default.conf 保持一致
 WG_PORT="${WG_PORT:-11011}"
@@ -46,7 +47,7 @@ AUTO=false
 PUBLIC_HOST=""
 WITH_NODE="yes"
 SERVER_HOST=""
-# Config-server URL path token (`udp://host:port/<token>`). Default matches built-in admin.
+# Config-server URL path token (`wss://host/__et_ws/<token>`). Default matches built-in admin.
 CONFIG_TOKEN="admin"
 # Deprecated alias kept for CLI compat (--web-username).
 WEB_USERNAME=""
@@ -285,8 +286,10 @@ parse_config_server_url() {
 
   if [[ "$raw" == */* ]]; then
     local path_part="${raw#*/}"
-    CS_TOKEN="${path_part%%/*}"
-    CS_TOKEN="${CS_TOKEN%%\?*}"
+    # Token is the last non-empty path segment (`/token` or `/__et_ws/<token>`).
+    path_part="${path_part%%\?*}"
+    path_part="${path_part%/}"
+    CS_TOKEN="${path_part##*/}"
     raw="${raw%%/*}"
   fi
 
@@ -308,27 +311,95 @@ parse_config_server_url() {
   fi
 }
 
-# First scheme from comma list (client URLs must be single-scheme).
+# First dialable scheme from comma list (client URLs must be single-scheme).
+# `api-ws` / `api_ws` are server-only; skip them so `udp,api-ws` → `udp`.
+# Empty string means only api-ws (or empty spec) — use build_api_ws_client_url.
 primary_config_scheme() {
   local spec="${1:-$CONFIG_PROTOCOL}"
-  local first="${spec%%,*}"
-  first="$(echo "$first" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
-  [[ -n "$first" ]] || first="udp"
-  echo "$first"
+  local proto
+  local -a protos=()
+  IFS=',' read -ra protos <<<"$spec"
+  for proto in "${protos[@]}"; do
+    proto="$(printf '%s' "$proto" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+    case "$proto" in
+      ""|api-ws|api_ws) continue ;;
+      *)
+        echo "$proto"
+        return 0
+        ;;
+    esac
+  done
+  echo ""
 }
 
-# Build udp|tcp://host:port/token (brackets IPv6). protocol may be a list → uses primary.
+# True if CONFIG_PROTOCOL (or arg) includes api-ws / api_ws.
+config_protocol_has_api_ws() {
+  local spec="${1:-$CONFIG_PROTOCOL}"
+  local proto
+  local -a protos=()
+  IFS=',' read -ra protos <<<"$spec"
+  for proto in "${protos[@]}"; do
+    proto="$(printf '%s' "$proto" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+    case "$proto" in
+      api-ws|api_ws) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# Client URL for api-ws: wss via nginx, else ws on API_PORT path.
+build_api_ws_client_url() {
+  local host="$1"
+  local token="$2"
+  if [[ "${NGINX_HTTPS_PROXY:-no}" == "yes" ]]; then
+    echo "wss://${host}/__et_ws/${token}"
+    return 0
+  fi
+  if [[ "$host" == *:* ]]; then
+    echo "ws://[${host}]:${API_PORT}/__et_ws/${token}"
+  else
+    echo "ws://${host}:${API_PORT}/__et_ws/${token}"
+  fi
+}
+
+# Build udp|tcp/ws|wss://host[:port]/[__et_ws/]token (brackets IPv6).
+# protocol may be a list → uses primary. If the list is only api-ws,
+# builds the API-path WebSocket URL instead. Default ports (ws:80, wss:443)
+# are omitted from the URL.
 build_config_server_url() {
   local protocol
   protocol="$(primary_config_scheme "$1")"
   local host="$2"
   local port="$3"
   local token="$4"
-  if [[ "$host" == *:* ]]; then
-    echo "${protocol}://[${host}]:${port}/${token}"
-  else
-    echo "${protocol}://${host}:${port}/${token}"
+  if [[ -z "$protocol" ]]; then
+    build_api_ws_client_url "$host" "$token"
+    return 0
   fi
+  local host_fmt="$host"
+  if [[ "$host" == *:* && "$host" != \[*\] ]]; then
+    host_fmt="[${host}]"
+  fi
+  local authority="$host_fmt"
+  if [[ -n "$port" ]] && ! { [[ "$protocol" == "ws" && "$port" == "80" ]] || [[ "$protocol" == "wss" && "$port" == "443" ]]; }; then
+    authority="${host_fmt}:${port}"
+  fi
+  local path="/${token}"
+  case "$protocol" in
+    ws|wss) path="/__et_ws/${token}" ;;
+  esac
+  echo "${protocol}://${authority}${path}"
+}
+
+# Preferred public client URL: wss via nginx when api-ws is enabled; else primary dial scheme.
+build_preferred_config_server_url() {
+  local host="$1"
+  local token="$2"
+  if config_protocol_has_api_ws && [[ "${NGINX_HTTPS_PROXY:-no}" == "yes" ]]; then
+    build_api_ws_client_url "$host" "$token"
+    return 0
+  fi
+  build_config_server_url "$CONFIG_PROTOCOL" "$host" "$CONFIG_PORT" "$token"
 }
 
 # Same rules as easytier-web validate_config_token_value.
@@ -634,7 +705,8 @@ detect_firewall_backend() {
   echo "none"
 }
 
-# 解析 CONFIG_PROTOCOL（支持逗号列表，如 udp,tcp）→ NEED_CONFIG_UDP / NEED_CONFIG_TCP
+# 解析 CONFIG_PROTOCOL（支持逗号列表，如 udp,api-ws）→ NEED_CONFIG_UDP / NEED_CONFIG_TCP
+# `api-ws` uses the API HTTP port (not CONFIG_PORT TCP), so it does not set NEED_CONFIG_TCP.
 parse_config_protocol_needs() {
   NEED_CONFIG_UDP=0
   NEED_CONFIG_TCP=0
@@ -646,23 +718,38 @@ parse_config_protocol_needs() {
     case "$proto" in
       udp) NEED_CONFIG_UDP=1 ;;
       tcp|ws|wss) NEED_CONFIG_TCP=1 ;;
+      api-ws|api_ws) ;; # rides on API / nginx 443
     esac
   done
 }
 
-# Human-readable listen/firewall ports for config-server, e.g. "UDP 22020、TCP 22020".
-# Default CONFIG_PROTOCOL is udp,tcp — both must be opened for Client tcp:// and udp:// URLs.
+# Human-readable listen/firewall ports for config-server.
+# Default CONFIG_PROTOCOL is api-ws — WS via API/443; no dedicated config UDP.
 format_config_firewall_ports() {
   parse_config_protocol_needs
   local -a parts=()
   (( NEED_CONFIG_UDP )) && parts+=("UDP ${CONFIG_PORT}")
   (( NEED_CONFIG_TCP )) && parts+=("TCP ${CONFIG_PORT}")
   if ((${#parts[@]} == 0)); then
+    local lowered
+    lowered="$(printf '%s' "$CONFIG_PROTOCOL" | tr '[:upper:]' '[:lower:]')"
+    case ",${lowered}," in
+      *,api-ws,*|*,api_ws,*)
+        echo "api-ws via API TCP ${API_PORT:-\?}（或 Nginx 443）"
+        return 0
+        ;;
+    esac
     echo "${CONFIG_PROTOCOL} ${CONFIG_PORT}"
     return 0
   fi
-  local IFS='、'
-  echo "${parts[*]}"
+  # ASCII join — avoid locale/encoding issues with CJK delimiters in CI shells.
+  local out=""
+  local p
+  for p in "${parts[@]}"; do
+    [[ -n "$out" ]] && out+=", "
+    out+="$p"
+  done
+  echo "$out"
 }
 
 # 本机节点 / core 时额外放行默认 listeners（wg/ws/wss）
@@ -683,12 +770,19 @@ print_firewall_port_hint() {
     echo "  TCP ${API_PORT}     Web / API"
   fi
   if (( NEED_CONFIG_UDP )); then
-    echo "  UDP ${CONFIG_PORT}     配置下发（Client udp://，默认开启）"
+    echo "  UDP ${CONFIG_PORT}     配置下发（显式启用了 udp）"
   fi
   if (( NEED_CONFIG_TCP )); then
-    echo "  TCP ${CONFIG_PORT}     配置下发（Client tcp://，与 UDP 同端口；默认与 UDP 同时开启）"
+    echo "  TCP ${CONFIG_PORT}     配置下发（显式启用了 tcp/独立 ws）"
   fi
-  if (( !NEED_CONFIG_UDP && !NEED_CONFIG_TCP )); then
+  if config_protocol_has_api_ws; then
+    if [[ "$NGINX_HTTPS_PROXY" == "yes" ]]; then
+      echo "  （api-ws：节点 wss://域名/__et_ws/<token>，经 Nginx 443）"
+    else
+      echo "  （api-ws：节点 ws://主机:${API_PORT}/__et_ws/<token>，与 Web/API 同 TCP 口）"
+    fi
+  fi
+  if (( !NEED_CONFIG_UDP && !NEED_CONFIG_TCP )) && ! config_protocol_has_api_ws; then
     echo "  ${CONFIG_PROTOCOL} ${CONFIG_PORT}  配置下发（未知协议，请手动放行）"
   fi
   echo "  UDP/TCP ${CORE_PORT}  节点 P2P 组网"
@@ -1332,12 +1426,18 @@ generate_strong_password() {
 validate_server_ports() {
   [[ "$MODE" == "server" ]] || return 0
   if [[ "$API_PORT" == "$CONFIG_PORT" ]]; then
-    case "$CONFIG_PROTOCOL" in
-      tcp|ws|wss)
-        err "Web/API（TCP ${API_PORT}）与配置下发（${CONFIG_PROTOCOL} ${CONFIG_PORT}）同端口会冲突，请改端口或配置协议改为 udp"
-        exit 1
-        ;;
-    esac
+    local proto
+    local -a protos=()
+    IFS=',' read -ra protos <<<"${CONFIG_PROTOCOL}"
+    for proto in "${protos[@]}"; do
+      proto="$(printf '%s' "$proto" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+      case "$proto" in
+        tcp|ws|wss)
+          err "Web/API（TCP ${API_PORT}）与配置下发（${proto} ${CONFIG_PORT}）同端口会冲突；请改端口，或改用 udp,api-ws（api-ws 挂在 API 口）"
+          exit 1
+          ;;
+      esac
+    done
   fi
 }
 
@@ -1370,12 +1470,19 @@ apply_defaults() {
     if [[ "$SERVER_HOST" =~ ^(udp|tcp|ws|wss):// ]]; then
       parse_config_server_url "$SERVER_HOST"
       if [[ -n "$CS_HOST" ]]; then SERVER_HOST="$CS_HOST"; fi
-      if [[ -n "$CS_PORT" ]]; then CONFIG_PORT="$CS_PORT"; fi
+      if [[ -n "$CS_PORT" ]]; then
+        CONFIG_PORT="$CS_PORT"
+      elif [[ "$CS_SCHEME" == "wss" ]]; then
+        CONFIG_PORT="443"
+      elif [[ "$CS_SCHEME" == "ws" ]]; then
+        CONFIG_PORT="80"
+      fi
       if [[ -n "$CS_SCHEME" ]]; then CONFIG_PROTOCOL="$CS_SCHEME"; fi
       if [[ -n "$CS_TOKEN" ]]; then CONFIG_TOKEN="$CS_TOKEN"; fi
     else
-      # Client dial URL must be single-scheme; collapse listen lists like udp,tcp
+      # Client dial URL must be single-scheme; collapse listen lists like udp,api-ws
       CONFIG_PROTOCOL="$(primary_config_scheme)"
+      [[ -n "$CONFIG_PROTOCOL" ]] || CONFIG_PROTOCOL="udp"
     fi
     SERVER_HOST="$(normalize_host_input "$SERVER_HOST")"
     validate_required_host "控制台地址" "$SERVER_HOST" || exit 1
@@ -2503,7 +2610,12 @@ install_server() {
 
   if [[ "$WITH_NODE" == "yes" ]]; then
     local local_cs
-    local_cs="$(build_config_server_url "$CONFIG_PROTOCOL" "127.0.0.1" "$CONFIG_PORT" "$CONFIG_TOKEN")"
+    # Loopback must use plain ws on the API port (api-ws); never wss://127.0.0.1.
+    if config_protocol_has_api_ws; then
+      local_cs="ws://127.0.0.1:${API_PORT}/__et_ws/${CONFIG_TOKEN}"
+    else
+      local_cs="$(build_config_server_url "$CONFIG_PROTOCOL" "127.0.0.1" "$CONFIG_PORT" "$CONFIG_TOKEN")"
+    fi
     write_core_service "$local_cs" "node0" "yes"
     systemctl enable ET-core@node0.service
     systemctl restart ET-core@node0.service
@@ -2514,7 +2626,7 @@ install_server() {
   local api_url host_clean reg_note pass_note backup_note="" cs_url nat_note
   api_url="$(api_host_url "$PUBLIC_HOST")"
   host_clean="$(normalize_host_input "$PUBLIC_HOST")"
-  cs_url="$(build_config_server_url "$CONFIG_PROTOCOL" "$host_clean" "$CONFIG_PORT" "$CONFIG_TOKEN")"
+  cs_url="$(build_preferred_config_server_url "$host_clean" "$CONFIG_TOKEN")"
   nat_note="$(nat_status_line)"
   if [[ "$ENABLE_DAILY_BACKUP" == "yes" ]]; then
     backup_note="备份目录: ${BACKUP_DIR}（每日 ${BACKUP_HOUR}:00，保留 ${BACKUP_RETENTION_DAYS} 天）"
@@ -2527,13 +2639,16 @@ install_server() {
   else
     pass_note="admin 密码: 已自动生成（见上方输出或 admin-credentials.txt）"
   fi
+  local local_cs_info="—"
+  if [[ "$WITH_NODE" == "yes" ]]; then
+    local_cs_info="ws://127.0.0.1:${API_PORT}/__et_ws/${CONFIG_TOKEN}"
+  fi
   cat >"${INSTALL_PATH}/INSTALL_INFO.txt" <<EOF
 EasyTier Server 安装完成
 ========================
 Web 控制台: ${api_url}
-配置下发监听: ${CONFIG_PROTOCOL} :${CONFIG_PORT}（默认 udp,tcp 双协议同端口）
+配置下发监听: ${CONFIG_PROTOCOL}（默认 api-ws：API 口 /__et_ws，无独立 config UDP）
 客户端连接示例: ${cs_url}
-  （也可按网络改用另一协议，如 tcp:// 或 udp://，主机/端口/token 相同）
 接入 Token: ${CONFIG_TOKEN}
 ${reg_note}
 ${pass_note}
@@ -2543,10 +2658,10 @@ ${nat_note}
 下一步:
 1. 浏览器打开 ${api_url}，使用 admin 账号登录（内置账号，无需注册）
 2. 在 Web「接入 Token」中确认/管理 Token（默认与用户名 admin 相同）
-3. 其他节点 client 连接（任选 udp 或 tcp，按网络环境）:
+3. 其他节点 client 连接（wss，经 Nginx 443；或本机 ws）:
    ${cs_url}
 
-本机节点: ET-core@node0 -> $(build_config_server_url "$CONFIG_PROTOCOL" "127.0.0.1" "$CONFIG_PORT" "$CONFIG_TOKEN")
+本机节点: ET-core@node0 -> ${local_cs_info}
 数据库: ${INSTALL_PATH}/et.db
 ${backup_note}
 EOF
@@ -2807,7 +2922,7 @@ prompt_interactive() {
     prompt_required_host "控制台域名" PUBLIC_HOST
     read -rp "Web/API 端口 (TCP) [${API_PORT}]: " p; [[ -n "$p" ]] && API_PORT="$p"
     read -rp "配置下发端口 [${CONFIG_PORT}]: " p; [[ -n "$p" ]] && CONFIG_PORT="$p"
-    read -rp "配置协议（可逗号多选，如 udp,tcp）[${CONFIG_PROTOCOL}]: " p; [[ -n "$p" ]] && CONFIG_PROTOCOL="$p"
+    read -rp "配置协议（推荐 api-ws；可逗号多选）[${CONFIG_PROTOCOL}]: " p; [[ -n "$p" ]] && CONFIG_PROTOCOL="$p"
     read -rp "是否通过 Nginx HTTPS 443 反代 Web 控制台? [y/N]: " yn
     if [[ "$yn" =~ ^[Yy] ]]; then
       NGINX_HTTPS_PROXY=yes
@@ -2860,12 +2975,15 @@ prompt_interactive() {
   elif [[ "$MODE" == "client" ]]; then
     prompt_required_host "控制台地址" SERVER_HOST
     read -rp "配置下发端口 [${CONFIG_PORT}]: " p; [[ -n "$p" ]] && CONFIG_PORT="$p"
-    read -rp "客户端连接协议 udp/tcp/ws [$(primary_config_scheme)]: " p
+    local client_proto_default
+    client_proto_default="$(primary_config_scheme)"
+    [[ -n "$client_proto_default" ]] || client_proto_default="udp"
+    read -rp "客户端连接协议 udp/tcp/ws [${client_proto_default}]: " p
     if [[ -n "$p" ]]; then
       CONFIG_PROTOCOL="$p"
     else
       # Prefer single scheme for client URLs when default is a listen list
-      CONFIG_PROTOCOL="$(primary_config_scheme)"
+      CONFIG_PROTOCOL="$client_proto_default"
     fi
     read -rp "接入 Token [${CONFIG_TOKEN}]: " u
     if [[ -n "$u" ]]; then

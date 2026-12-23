@@ -156,7 +156,7 @@ function Start-EasytierWebDev {
 
     $frontendDir = Join-Path $RepoRoot 'easytier-web\frontend'
     $dbPath = Join-Path $RepoRoot 'et.db'
-    $apiUrl = 'http://localhost:11211'
+    $apiUrl = 'http://localhost:22020'
     $webHint = 'http://localhost:5173'
     $etTemp = $env:TEMP
 
@@ -182,13 +182,13 @@ Set-Location '$frontendDir'
 `$env:TMP = '$etTemp'
 Write-Host 'EasyTier-web frontend - pnpm dev (Vite)' -ForegroundColor Cyan
 Write-Host '  proxy /api -> $apiUrl'
-Write-Host '  waiting for API port 11211 (cargo may still be compiling) ...'
+Write-Host '  waiting for API port 22020 (cargo may still be compiling) ...'
 `$deadline = (Get-Date).AddMinutes(8)
 do {
   `$ok = `$false
   try {
     `$tcp = New-Object System.Net.Sockets.TcpClient
-    `$tcp.Connect('127.0.0.1', 11211)
+    `$tcp.Connect('127.0.0.1', 22020)
     `$tcp.Close()
     `$ok = `$true
   } catch {
