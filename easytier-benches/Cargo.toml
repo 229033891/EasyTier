@@ -1,6 +1,6 @@
 [package]
 name = "easytier-benches"
-version = "2.7.14"
+version = "2.7.15"
 edition.workspace = true
 rust-version.workspace = true
 description = "Criterion benchmarks for EasyTier hot paths"
