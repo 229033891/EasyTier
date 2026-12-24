@@ -176,7 +176,7 @@ impl InterfaceControl {
         let Ok(key) = RegistryManager::open_interface_key(interface_guid, prefix) else {
             return;
         };
-        let Ok(value) = key.get_value::<String>("NameServer") else {
+        let Ok(value) = key.get_value::<String, _>("NameServer") else {
             return;
         };
         match plan_clear_fake_ip_nameserver(&value, MAGIC_DNS_FAKE_IP) {
