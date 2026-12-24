@@ -21,7 +21,9 @@ pub trait SystemConfig: Send + Sync {
 
 /// Pure decision for stripping MagicDNS fake-IP from a comma-separated NameServer value.
 ///
-/// Kept OS-agnostic so Linux CI can unit-test the Windows residual-cleanup planner.
+/// Compiled on Windows (production cleanup) and under `cfg(test)` so Linux CI can
+/// unit-test the planner without pulling in the Windows registry module.
+#[cfg(any(test, target_os = "windows"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ClearFakeIpPlan {
     Noop,
@@ -31,13 +33,14 @@ pub(crate) enum ClearFakeIpPlan {
     Rewrite(String),
 }
 
+#[cfg(any(test, target_os = "windows"))]
 pub(crate) fn plan_clear_fake_ip_nameserver(value: &str, fake_ip: &str) -> ClearFakeIpPlan {
     let parts: Vec<&str> = value
         .split(',')
         .map(str::trim)
         .filter(|part| !part.is_empty())
         .collect();
-    if parts.is_empty() || !parts.iter().any(|part| *part == fake_ip) {
+    if parts.is_empty() || !parts.contains(&fake_ip) {
         return ClearFakeIpPlan::Noop;
     }
     if parts.iter().all(|part| *part == fake_ip) {

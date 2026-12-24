@@ -214,8 +214,9 @@ mod tests {
     async fn test_manager_wait() {
         let manager = Arc::new(native_instance_manager());
         let temp_dir = tempfile::tempdir().unwrap();
+        // Use a real config-server scheme (ring:// is not a dialable endpoint).
         let client = super::run_web_client(
-            format!("ring://{}/test", uuid::Uuid::new_v4()).as_str(),
+            "udp://127.0.0.1:1/test",
             MachineIdOptions {
                 explicit_machine_id: None,
                 state_dir: Some(temp_dir.path().to_path_buf()),
