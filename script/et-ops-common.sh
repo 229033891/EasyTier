@@ -2948,14 +2948,27 @@ prompt_interactive() {
   if [[ "$MODE" == "server" ]]; then
     prompt_required_host "控制台域名" PUBLIC_HOST
     read -rp "Web/API 端口 (TCP) [${API_PORT}]: " p; [[ -n "$p" ]] && API_PORT="$p"
-    read -rp "配置下发端口 [${CONFIG_PORT}]: " p; [[ -n "$p" ]] && CONFIG_PORT="$p"
     read -rp "配置协议（推荐 api-ws；可逗号多选）[${CONFIG_PROTOCOL}]: " p; [[ -n "$p" ]] && CONFIG_PROTOCOL="$p"
+    parse_config_protocol_needs
+    if (( NEED_CONFIG_UDP || NEED_CONFIG_TCP )); then
+      read -rp "配置下发端口（独立 udp/tcp/ws 口）[${CONFIG_PORT}]: " p
+      [[ -n "$p" ]] && CONFIG_PORT="$p"
+    else
+      # Pure api-ws: config WebSocket shares the API listen port — no dedicated config socket.
+      CONFIG_PORT="$API_PORT"
+      log "配置协议为 api-ws：节点走 API 口 ${API_PORT} 的 /__et_ws/<token>，不另开配置端口"
+    fi
     read -rp "是否通过 Nginx HTTPS 443 反代 Web 控制台? [y/N]: " yn
     if [[ "$yn" =~ ^[Yy] ]]; then
       NGINX_HTTPS_PROXY=yes
       read -rp "HTTPS 端口 [${NGINX_SSL_PORT}]: " p
       [[ -n "$p" ]] && NGINX_SSL_PORT="$p"
-      log "将使用 https://域名 对外访问，无需对外放行 Web TCP ${API_PORT}；配置下发 $(format_config_firewall_ports) 仍须放行"
+      parse_config_protocol_needs
+      if (( NEED_CONFIG_UDP || NEED_CONFIG_TCP )); then
+        log "将使用 https://域名 对外访问，无需对外放行 Web TCP ${API_PORT}；配置下发 $(format_config_firewall_ports) 仍须放行"
+      else
+        log "将使用 https://域名 对外访问（含 wss://…/__et_ws）；无需对外放行 Web/API TCP ${API_PORT}"
+      fi
       log "Nginx 须手动部署并反代到 http://127.0.0.1:${API_PORT}，示例见 docs/ops/deploy-install.md"
     else
       NGINX_HTTPS_PROXY=no
@@ -3001,17 +3014,34 @@ prompt_interactive() {
     fi
   elif [[ "$MODE" == "client" ]]; then
     prompt_required_host "控制台地址" SERVER_HOST
-    read -rp "配置下发端口 [${CONFIG_PORT}]: " p; [[ -n "$p" ]] && CONFIG_PORT="$p"
     local client_proto_default
     client_proto_default="$(primary_config_scheme)"
-    [[ -n "$client_proto_default" ]] || client_proto_default="udp"
-    read -rp "客户端连接协议 udp/tcp/ws [${client_proto_default}]: " p
+    # Server default is api-ws → clients dial wss (via HTTPS) or ws (direct).
+    [[ -n "$client_proto_default" ]] || client_proto_default="wss"
+    read -rp "客户端连接协议 wss/ws/udp/tcp [${client_proto_default}]: " p
     if [[ -n "$p" ]]; then
       CONFIG_PROTOCOL="$p"
     else
-      # Prefer single scheme for client URLs when default is a listen list
       CONFIG_PROTOCOL="$client_proto_default"
     fi
+    case "$(printf '%s' "$CONFIG_PROTOCOL" | tr '[:upper:]' '[:lower:]')" in
+      wss)
+        log "wss 默认经 HTTPS 443，一般无需单独配置下发端口"
+        CONFIG_PORT="443"
+        ;;
+      ws)
+        read -rp "配置下发端口（控制台 API 口）[${API_PORT}]: " p
+        [[ -n "$p" ]] && CONFIG_PORT="$p" || CONFIG_PORT="$API_PORT"
+        ;;
+      udp|tcp)
+        read -rp "配置下发端口 [${CONFIG_PORT}]: " p
+        [[ -n "$p" ]] && CONFIG_PORT="$p"
+        ;;
+      *)
+        read -rp "配置下发端口 [${CONFIG_PORT}]: " p
+        [[ -n "$p" ]] && CONFIG_PORT="$p"
+        ;;
+    esac
     read -rp "接入 Token [${CONFIG_TOKEN}]: " u
     if [[ -n "$u" ]]; then
       validate_config_token "$u" "接入 Token" || exit 1
