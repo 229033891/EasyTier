@@ -108,11 +108,13 @@ sudo docker compose --profile console up -d
 **本机自建控制台时**，把节点里的 `--config-server` 改为指向本机，例如：
 
 ```text
-udp://127.0.0.1:22020/admin
-# 或 tcp://127.0.0.1:22020/admin（控制台默认同时监听 UDP+TCP）
+# compose 控制台默认 API 8080 + api-ws（WebSocket 挂在同一口）
+ws://127.0.0.1:8080/__et_ws/admin
+# 经本机 Nginx HTTPS 反代时用：
+# wss://et.example.com/__et_ws/admin
 ```
 
-（`host` 网络下本机回环即可；跨容器不要用容器名，节点不在 bridge 网络里。）
+（`host` 网络下本机回环即可；跨容器不要用容器名，节点不在 bridge 网络里。勿再写 `udp://`/`tcp://`，除非控制台显式开了独立 config 口。）
 
 ### 2.4 查看状态 / 日志
 

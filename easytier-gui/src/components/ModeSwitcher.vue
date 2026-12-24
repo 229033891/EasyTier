@@ -255,6 +255,14 @@ const serviceMode = computed({
   },
 })
 
+/** Long help for the config-server section (? tip); service mode appends service_hint. */
+const configServerHelpTooltip = computed(() => {
+  const parts = [t('config-server.description').trim()]
+  if (serviceMode.value)
+    parts.push(t('config-server.service_hint').trim())
+  return parts.join('\n\n')
+})
+
 const remoteMode = computed({
   get: () => model.value.mode === 'remote' ? model.value as RemoteMode : undefined,
   set: (value) => {
@@ -432,10 +440,14 @@ watch(() => model.value.mode, async (newMode, oldMode) => {
         <div class="flex items-center gap-1">
           <label class="m-0 font-medium">{{ t('config-server.title') }}</label>
           <i
-            v-if="serviceMode"
-            v-tooltip.top="t('config-server.service_hint')" class="pi pi-question-circle config-help-tip"
+            v-tooltip.top="{
+              value: configServerHelpTooltip.replace(/\n/g, '<br>'),
+              escape: false,
+              class: 'config-server-help-tooltip',
+            }"
+            class="pi pi-question-circle config-help-tip"
             tabindex="0"
-            :aria-label="t('config-server.service_hint')"
+            :aria-label="configServerHelpTooltip"
             role="img"
           />
         </div>
@@ -444,9 +456,6 @@ watch(() => model.value.mode, async (newMode, oldMode) => {
           :value="configServerStatusLabel"
         />
       </div>
-      <p class="text-xs text-secondary m-0 whitespace-pre-line leading-relaxed">
-        {{ t('config-server.description') }}
-      </p>
       <Message v-if="configServerLastError" severity="error" :closable="false" class="mb-0">
         {{ configServerLastError }}
       </Message>
@@ -517,3 +526,13 @@ watch(() => model.value.mode, async (newMode, oldMode) => {
     </div>
   </div>
 </template>
+
+<style>
+/* Teleported PrimeVue tooltip — keep long config-server help readable */
+.p-tooltip.config-server-help-tooltip,
+.p-tooltip.config-server-help-tooltip .p-tooltip-text {
+  max-width: min(22rem, 90vw);
+  line-height: 1.45;
+  white-space: normal;
+}
+</style>

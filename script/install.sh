@@ -13,12 +13,17 @@
 #
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
+# When piped / bash -c, BASH_SOURCE[0] may be unset — do not treat cwd as SCRIPT_DIR.
+_SRC="${BASH_SOURCE[0]:-}"
+SCRIPT_DIR=""
+if [[ -n "$_SRC" && "$_SRC" != "-" && -f "$_SRC" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "$_SRC")" 2>/dev/null && pwd || true)"
+fi
 ET_COMMON_URL="${ET_COMMON_URL:-https://raw.githubusercontent.com/229033891/EasyTier/main/script/et-ops-common.sh}"
 
 load_et_ops_common() {
   local common="" tmp=""
-  if [[ -n "${SCRIPT_DIR:-}" && -f "${SCRIPT_DIR}/et-ops-common.sh" ]]; then
+  if [[ "${ET_FORCE_REMOTE_COMMON:-}" != "1" && -n "${SCRIPT_DIR:-}" && -f "${SCRIPT_DIR}/et-ops-common.sh" ]]; then
     common="${SCRIPT_DIR}/et-ops-common.sh"
     # shellcheck source=et-ops-common.sh
     source "$common"
@@ -27,8 +32,9 @@ load_et_ops_common() {
   # curl|bash 或单文件场景：下载公共库到临时文件再 source
   command -v curl >/dev/null 2>&1 || {
     echo "[ERROR] 缺少 et-ops-common.sh 且无 curl，无法继续" >&2
-        exit 1
+    exit 1
   }
+  echo "[INFO] 从 GitHub 拉取 et-ops-common.sh ..." >&2
   tmp="$(mktemp)"
   if ! curl -fsSL --connect-timeout 20 --max-time 120 "$ET_COMMON_URL" -o "$tmp"; then
     rm -f "$tmp"

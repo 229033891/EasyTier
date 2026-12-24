@@ -37,6 +37,8 @@ CONFIG_PORT="${CONFIG_PORT:-22020}"
 # Client --config-server URL always uses a single scheme (see primary_config_scheme).
 # `api-ws` rides on the API HTTP port (/__et_ws/<token>); no config UDP by default.
 CONFIG_PROTOCOL="${CONFIG_PROTOCOL:-api-ws}"
+# Set by parse_* when --config-protocol is passed (survives load_runtime_config_from_systemd).
+CONFIG_PROTOCOL_SET_BY_CLI="${CONFIG_PROTOCOL_SET_BY_CLI:-no}"
 CORE_PORT="${CORE_PORT:-11010}"
 # core 默认 listeners 额外端口（wg/ws、wss）；与 default.conf 保持一致
 WG_PORT="${WG_PORT:-11011}"
@@ -838,11 +840,27 @@ configure_ufw_rules() {
       ufw allow "${CONFIG_PORT}/udp" comment 'EasyTier Config UDP'
       log "UFW: 已放行 UDP ${CONFIG_PORT}（配置下发）"
     fi
+  else
+    # api-ws-only：收回旧的独立 config UDP 放行（幂等；规则不存在则忽略）
+    if ufw_rule_exists "${CONFIG_PORT}/udp"; then
+      ufw --force delete allow "${CONFIG_PORT}/udp" >/dev/null 2>&1 || true
+      log "UFW: 已删除 UDP ${CONFIG_PORT}（api-ws 不再需要独立 config UDP）"
+    fi
   fi
   if (( NEED_CONFIG_TCP )); then
     if ! ufw_rule_exists "${CONFIG_PORT}/tcp"; then
       ufw allow "${CONFIG_PORT}/tcp" comment 'EasyTier Config TCP'
       log "UFW: 已放行 TCP ${CONFIG_PORT}（配置下发）"
+    fi
+  else
+    # 独立 config TCP/ws；勿误删与 API 同端口时的 Web 放行（Nginx 模式下 API 本就不对外）
+    if [[ "$NGINX_HTTPS_PROXY" == "yes" || "$CONFIG_PORT" != "$API_PORT" ]]; then
+      if ufw_rule_exists "${CONFIG_PORT}/tcp"; then
+        # Only drop rules that look like config (comment) when possible; plain port delete is OK
+        # when CONFIG_PORT != API_PORT or Web is behind Nginx.
+        ufw --force delete allow "${CONFIG_PORT}/tcp" >/dev/null 2>&1 || true
+        log "UFW: 已删除 TCP ${CONFIG_PORT}（api-ws 不再需要独立 config TCP）"
+      fi
     fi
   fi
 
@@ -2001,8 +2019,12 @@ run_health_check() {
       fi
     fi
     if (( !need_udp && !need_tcp )); then
-      health_print fail "配置下发" "未知协议: ${CONFIG_PROTOCOL}"
-      fail=1
+      if config_protocol_has_api_ws; then
+        health_print ok "配置下发" "api-ws 经 API TCP ${API_PORT}（/__et_ws；无独立 config UDP/TCP）"
+      else
+        health_print fail "配置下发" "未知协议: ${CONFIG_PROTOCOL}"
+        fail=1
+      fi
     fi
 
     local domain
@@ -2499,7 +2521,12 @@ verify_nginx_https_proxy() {
     fi
   fi
 
-  health_print ok "配置下发" "$(format_config_firewall_ports) 仍需对外放行（不经 Nginx）"
+  parse_config_protocol_needs
+  if config_protocol_has_api_ws && (( !NEED_CONFIG_UDP && !NEED_CONFIG_TCP )); then
+    health_print ok "配置下发" "api-ws 经 Nginx ${NGINX_SSL_PORT}/TCP（wss://…/__et_ws/<token>），无需单独放行 22020"
+  else
+    health_print ok "配置下发" "$(format_config_firewall_ports) 仍需对外放行（不经 Nginx）"
+  fi
 
   if [[ "$strict" == "yes" && "$fails" -gt 0 ]]; then
     return 1
@@ -3064,7 +3091,7 @@ parse_install_args() {
       --server-host) SERVER_HOST="$2"; shift 2 ;;
       --api-port) API_PORT="$2"; shift 2 ;;
       --config-port) CONFIG_PORT="$2"; shift 2 ;;
-      --config-protocol) CONFIG_PROTOCOL="$2"; shift 2 ;;
+      --config-protocol) CONFIG_PROTOCOL="$2"; CONFIG_PROTOCOL_SET_BY_CLI=yes; shift 2 ;;
       --with-node) WITH_NODE="$2"; shift 2 ;;
       --config-token) CONFIG_TOKEN="$2"; shift 2 ;;
       --web-username) WEB_USERNAME="$2"; shift 2 ;; # deprecated alias for --config-token
@@ -3116,7 +3143,7 @@ parse_common_args() {
       --public-host) PUBLIC_HOST="$2"; shift 2 ;;
       --server-host) SERVER_HOST="$2"; shift 2 ;;
       --config-token) CONFIG_TOKEN="$2"; shift 2 ;;
-      --config-protocol) CONFIG_PROTOCOL="$2"; shift 2 ;;
+      --config-protocol) CONFIG_PROTOCOL="$2"; CONFIG_PROTOCOL_SET_BY_CLI=yes; shift 2 ;;
       --config-port) CONFIG_PORT="$2"; shift 2 ;;
       --enable-nat|--nat) ENABLE_NAT="yes"; NAT_PROMPT_DONE=true; shift ;;
       --no-nat) ENABLE_NAT="no"; NAT_PROMPT_DONE=true; shift ;;
@@ -3165,7 +3192,15 @@ cmd_update() {
     exit 1
   fi
 
+  # Capture CLI overrides before load_runtime overwrites from the live unit.
+  local cli_config_protocol="$CONFIG_PROTOCOL"
+  local cli_config_protocol_set="$CONFIG_PROTOCOL_SET_BY_CLI"
+
   load_runtime_config_from_systemd
+  if [[ "$cli_config_protocol_set" == "yes" ]]; then
+    CONFIG_PROTOCOL="$cli_config_protocol"
+    log "使用命令行协议: ${CONFIG_PROTOCOL}"
+  fi
   # CLI --no-nat / --enable-nat 优先；否则从 install-options / 运行态恢复
   if [[ "$NAT_PROMPT_DONE" != "true" ]]; then
     reconcile_nat_from_runtime
@@ -3275,7 +3310,12 @@ cmd_update() {
   fi
   if [[ "$had_node0" == "yes" ]]; then
     local local_cs
-    local_cs="$(build_config_server_url "$CONFIG_PROTOCOL" "127.0.0.1" "$CONFIG_PORT" "$CONFIG_TOKEN")"
+    # Loopback must use plain ws on the API port (api-ws); never wss://127.0.0.1.
+    if config_protocol_has_api_ws; then
+      local_cs="ws://127.0.0.1:${API_PORT}/__et_ws/${CONFIG_TOKEN}"
+    else
+      local_cs="$(build_config_server_url "$CONFIG_PROTOCOL" "127.0.0.1" "$CONFIG_PORT" "$CONFIG_TOKEN")"
+    fi
     write_core_service "$local_cs" "node0" "yes"
     systemctl enable ET-core@node0.service
   fi
@@ -3287,7 +3327,11 @@ cmd_update() {
     else
       local host_clean config_server
       host_clean="$(normalize_host_input "${SERVER_HOST:-${PUBLIC_HOST:-127.0.0.1}}")"
-      config_server="$(build_config_server_url "$CONFIG_PROTOCOL" "$host_clean" "$CONFIG_PORT" "$CONFIG_TOKEN")"
+      if config_protocol_has_api_ws && [[ "${NGINX_HTTPS_PROXY:-no}" == "yes" ]]; then
+        config_server="$(build_api_ws_client_url "$host_clean" "$CONFIG_TOKEN")"
+      else
+        config_server="$(build_config_server_url "$CONFIG_PROTOCOL" "$host_clean" "$CONFIG_PORT" "$CONFIG_TOKEN")"
+      fi
       write_core_service "$config_server" "default" "no"
       systemctl enable ET-core@default.service
     fi

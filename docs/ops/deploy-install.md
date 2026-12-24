@@ -98,6 +98,9 @@ systemd / 脚本安装时请确认 unit 的 `WorkingDirectory`（或显式传绝
 **不自动生成 Nginx 配置**）。须手动部署 Nginx，例如：
 
 ```nginx
+# 全局（若宝塔已有 0.websocket.conf 可省略）
+# map $http_upgrade $connection_upgrade { default upgrade; '' close; }
+
 server {
     listen 443 ssl http2;
     server_name et.example.com;   # 改成你的域名
@@ -106,18 +109,22 @@ server {
     # ssl_certificate_key /path/to/privkey.pem;
 
     location / {
-        proxy_pass http://127.0.0.1:22020;
+        proxy_pass http://127.0.0.1:22020;   # 控制台 + /__et_ws 同口（api-ws）
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_buffering off;
+        proxy_read_timeout 86400s;
     }
 }
 ```
 
 宝塔可将上述内容放到 `/www/server/panel/vhost/nginx/<域名>.conf`。
-配置下发端口 **UDP 22020 与 TCP 22020** 仍须直连（默认双协议），不能只靠 HTTPS 反代。
+默认 **api-ws**：节点走 `wss://域名/__et_ws/<token>`（经 Nginx 443），**不必**再对公网放行 22020。仅在显式启用 `udp`/`tcp`/`ws` 独立 config 口时才需直连对应端口。
 
 ```bash
 # 自动化示例（Nginx 仍须手动部署）
@@ -132,16 +139,16 @@ Client 节点使用 **接入密钥**（原称接入 Token；默认 `admin`，可
 sudo bash script/install.sh install --mode client --auto \
   --server-host et.example.com \
   --config-token admin
+# 有 Nginx HTTPS 时脚本会写成 wss://et.example.com/__et_ws/admin
 ```
 
 也可直接粘贴完整 URL：
 
 ```bash
 sudo bash script/install.sh install --mode client --auto \
-  --server-host 'udp://et.example.com:22020/admin'
-# 或 tcp://et.example.com:22020/admin（服务端默认同时监听两者）
+  --server-host 'wss://et.example.com/__et_ws/admin'
+# 旧用法（仅服务端仍开 udp/tcp 时）：udp://et.example.com:22020/admin
 ```
-
 ## 常用操作
 
 ```bash
