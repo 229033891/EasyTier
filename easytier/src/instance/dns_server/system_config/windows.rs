@@ -5,6 +5,7 @@ use std::io;
 use winreg::RegKey;
 
 use crate::common::ifcfg::RegistryManager;
+use crate::instance::dns_server::MAGIC_DNS_FAKE_IP;
 
 use super::{OSConfig, SystemConfig};
 
@@ -150,9 +151,63 @@ impl InterfaceControl {
             RegistryManager::IPV6_TCPIP_INTERFACE_PREFIX,
             take_nameservers(&self.last_nameservers_v6),
         );
+        // Crash / hard kill / AbortOnDrop can skip clean_env while leaving
+        // NameServer=MAGIC_DNS_FAKE_IP on the persistent wintun adapter. Always
+        // strip that sentinel even when last_nameservers_* does not match.
+        self.clear_fake_ip_nameserver();
         // 刷新缓存 best-effort：关闭路径上绝不 panic，失败直接忽略
         let _ = Command::new("ipconfig").arg("/flushdns").output();
         Ok(())
+    }
+
+    /// Remove adapter DNS when it is (only) the MagicDNS fake IP.
+    fn clear_fake_ip_nameserver(&self) {
+        Self::clear_fake_ip_on_prefix(
+            &self.interface_guid,
+            RegistryManager::IPV4_TCPIP_INTERFACE_PREFIX,
+        );
+        Self::clear_fake_ip_on_prefix(
+            &self.interface_guid,
+            RegistryManager::IPV6_TCPIP_INTERFACE_PREFIX,
+        );
+    }
+
+    fn clear_fake_ip_on_prefix(interface_guid: &str, prefix: &str) {
+        let Ok(key) = RegistryManager::open_interface_key(interface_guid, prefix) else {
+            return;
+        };
+        let Ok(value) = key.get_value::<String>("NameServer") else {
+            return;
+        };
+        let parts: Vec<&str> = value
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect();
+        if parts.is_empty() || !parts.iter().any(|part| *part == MAGIC_DNS_FAKE_IP) {
+            return;
+        }
+        if parts.iter().all(|part| *part == MAGIC_DNS_FAKE_IP) {
+            let _ = Self::delete_value(&key, "NameServer");
+            let _ = Self::delete_value(&key, "SearchList");
+            let _ = Self::delete_value(&key, "EnableMulticast");
+            return;
+        }
+        let filtered: Vec<&str> = parts
+            .iter()
+            .copied()
+            .filter(|part| *part != MAGIC_DNS_FAKE_IP)
+            .collect();
+        if filtered.is_empty() {
+            let _ = Self::delete_value(&key, "NameServer");
+            let _ = Self::delete_value(&key, "SearchList");
+            let _ = Self::delete_value(&key, "EnableMulticast");
+        } else if let Err(error) = key.set_value("NameServer", &filtered.join(",")) {
+            tracing::debug!(
+                ?error,
+                "failed to rewrite NameServer after stripping MagicDNS fake IP"
+            );
+        }
     }
 
     fn flush_dns(&self) -> io::Result<()> {
@@ -214,6 +269,26 @@ impl SystemConfig for WindowsDNSManager {
 
     fn close(&self) -> io::Result<()> {
         self.interface_control.close()
+    }
+}
+
+/// Strip residual MagicDNS fake-IP DNS from a persistent wintun adapter.
+///
+/// Safe to call when MagicDNS is off: only removes NameServer entries that are
+/// (or contain) [`MAGIC_DNS_FAKE_IP`]. Best-effort; never panics.
+pub fn clear_residual_magic_dns_adapter_dns(tun_dev_name: &str) {
+    match WindowsDNSManager::new(tun_dev_name) {
+        Ok(mgr) => {
+            mgr.interface_control.clear_fake_ip_nameserver();
+            let _ = Command::new("ipconfig").arg("/flushdns").output();
+        }
+        Err(error) => {
+            tracing::debug!(
+                ?error,
+                ifname = %tun_dev_name,
+                "skip residual MagicDNS DNS clear (adapter guid not found)"
+            );
+        }
     }
 }
 

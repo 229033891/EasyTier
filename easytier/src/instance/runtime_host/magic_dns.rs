@@ -1,7 +1,9 @@
 use cidr::Ipv4Inet;
 use easytier_core::instance::CorePacketPlane;
 #[cfg(feature = "magic-dns")]
-use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
+use tokio::task::JoinHandle;
+#[cfg(feature = "magic-dns")]
+use tokio_util::sync::CancellationToken;
 
 use crate::common::global_ctx::ArcGlobalCtx;
 #[cfg(feature = "magic-dns")]
@@ -15,8 +17,18 @@ pub(super) struct MagicDnsRuntime {
 
 #[cfg(feature = "magic-dns")]
 struct MagicDnsTask {
-    task: AbortOnDropHandle<()>,
     cancel: CancellationToken,
+    /// Plain JoinHandle (not AbortOnDrop): Drop only cancels so DnsRunner can
+    /// finish `clean_env` (Windows DNS rollback) instead of being aborted.
+    /// Wrapped in Option so `stop` can take-and-await without fighting Drop.
+    task: Option<JoinHandle<()>>,
+}
+
+#[cfg(feature = "magic-dns")]
+impl Drop for MagicDnsTask {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 impl MagicDnsRuntime {
@@ -27,7 +39,14 @@ impl MagicDnsRuntime {
         tun_dev: Option<String>,
         tun_ip: Ipv4Inet,
     ) -> Self {
-        let active = global_ctx.get_flags().accept_dns.then(|| {
+        let accept_dns = global_ctx.get_flags().accept_dns;
+        // When MagicDNS is off, still clear leftover fake-IP DNS on Windows so a
+        // previous crash / hard kill cannot keep hijacking system resolution.
+        #[cfg(all(feature = "tun", target_os = "windows"))]
+        if !accept_dns && let Some(ref ifname) = tun_dev {
+            crate::instance::dns_server::clear_residual_magic_dns_adapter_dns(ifname);
+        }
+        let active = accept_dns.then(|| {
             let mut runner = DnsRunner::new(
                 packet_plane,
                 global_ctx,
@@ -41,8 +60,8 @@ impl MagicDnsRuntime {
                 let _ = runner.run(task_cancel).await;
             });
             MagicDnsTask {
-                task: AbortOnDropHandle::new(task),
                 cancel,
+                task: Some(task),
             }
         });
         Self { active }
@@ -60,9 +79,11 @@ impl MagicDnsRuntime {
 
     #[cfg(feature = "magic-dns")]
     pub(super) async fn stop(&mut self) {
-        if let Some(active) = self.active.take() {
+        if let Some(mut active) = self.active.take() {
             active.cancel.cancel();
-            let _ = active.task.await;
+            if let Some(task) = active.task.take() {
+                let _ = task.await;
+            }
         }
     }
 

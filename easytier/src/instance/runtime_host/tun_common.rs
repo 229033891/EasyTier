@@ -205,6 +205,12 @@ pub(super) async fn cleanup_tun_leftovers(
     //    物理接口上，不会随 TUN 关闭消失。updater 收尾那段清理要等事件总线 Closed，
     //    而任务自己持有 global_ctx，永远等不到，所以在这里补一次。
     cleanup_underlay_exclude_routes(packet_plane, &ifcfg).await;
+
+    // 6) Windows wintun is persistent: MagicDNS may leave NameServer=10.255.255.254
+    //    on the adapter after a crash / hard kill / skipped clean_env. Strip it here
+    //    so public config-server DNS does not keep timing out on the fake IP.
+    #[cfg(all(feature = "magic-dns", feature = "tun", target_os = "windows"))]
+    crate::instance::dns_server::clear_residual_magic_dns_adapter_dns(&ifname);
 }
 
 /// 删除 exit-node 模式为保住 underlay 而钉在物理网卡上的主机路由。
