@@ -34,13 +34,12 @@ pub(crate) const DEFAULT_UDP_STUN_SERVERS: &[&str] = &[
     "74.125.250.129:19302", // stun.l.google.com
     "162.159.207.0:3478",   // stun.cloudflare.com
     "111.206.174.2:3478",   // stun.miwifi.com
-    "124.222.110.82:3478",  // stun.qq.com
     "106.12.251.52:3478",   // stun.chat.bilibili.com
+    "175.6.157.100:3478",   // stun.hitv.com
     "stun.l.google.com:19302",
     "stun1.l.google.com:19302",
     "stun.cloudflare.com:3478",
     "stun.miwifi.com",
-    "stun.qq.com",
     "stun.chat.bilibili.com",
     "stun.hitv.com",
 ];
