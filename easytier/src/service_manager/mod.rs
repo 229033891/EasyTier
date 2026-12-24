@@ -343,7 +343,7 @@ mod win_service_manager {
         service::{
             Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceDependency,
             ServiceErrorControl, ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo,
-            ServiceStartType, ServiceType,
+            ServiceStartType, ServiceState, ServiceType,
         },
         service_manager::{ServiceManager, ServiceManagerAccess},
     };
@@ -522,6 +522,34 @@ mod win_service_manager {
                 .open_service(ctx.label.to_qualified_name(), ServiceAccess::ALL_ACCESS)
                 .map_err(io::Error::other)?;
 
+            // change_config only updates SCM ImagePath/args; a still-running
+            // process keeps the old argv (e.g. --config-server). Ensure Stopped
+            // before rewriting config so the next start picks up new args.
+            // Disable failure restart while stopping so SCM cannot bring the
+            // old process back before args are updated.
+            let initial_state = service
+                .query_status()
+                .map_err(io::Error::other)?
+                .current_state;
+            if initial_state != ServiceState::Stopped {
+                configure_failure_actions(&service, true)?;
+                let stop_result = (|| -> io::Result<()> {
+                    if initial_state != ServiceState::StopPending {
+                        // Already stopping: only wait. Otherwise request stop.
+                        // Ignore stop errors that race with an in-flight stop;
+                        // wait_until_service_stopped is the source of truth.
+                        let _ = service.stop();
+                    }
+                    wait_until_service_stopped(&service, Duration::from_secs(30))
+                })();
+                if let Err(err) = stop_result {
+                    // Best-effort restore so a failed update does not leave
+                    // failure actions permanently cleared.
+                    let _ = configure_failure_actions(&service, ctx.disable_restart_on_failure);
+                    return Err(err);
+                }
+            }
+
             service
                 .change_config(&service_info)
                 .map_err(io::Error::other)?;
@@ -539,6 +567,26 @@ mod win_service_manager {
             configure_failure_actions(&service, ctx.disable_restart_on_failure)?;
 
             Ok(())
+        }
+    }
+
+    fn wait_until_service_stopped(service: &Service, timeout: Duration) -> io::Result<()> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match service
+                .query_status()
+                .map_err(io::Error::other)?
+                .current_state
+            {
+                ServiceState::Stopped => return Ok(()),
+                state if std::time::Instant::now() >= deadline => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("timed out waiting for service to stop (last state: {state:?})"),
+                    ));
+                }
+                _ => std::thread::sleep(Duration::from_millis(200)),
+            }
         }
     }
 

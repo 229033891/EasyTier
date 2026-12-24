@@ -1526,7 +1526,12 @@ async function initWithMode(mode: Mode) {
       }
       let serviceStatus = await getServiceStatus()
       const coreVersion = await getEasytierVersion()
-      if (serviceStatus === 'NotInstalled' || modeConfigChanged(mode) || mode.installed_core_version !== coreVersion || logLevelChanged) {
+      // Reinstall/update SCM args when install options drift (incl. --config-server).
+      const shouldUpdateService = serviceStatus === 'NotInstalled'
+        || modeConfigChanged(mode)
+        || mode.installed_core_version !== coreVersion
+        || logLevelChanged
+      if (shouldUpdateService) {
         mode.config_server_url = mode.config_server_url || undefined
         await initService({
           config_dir: mode.config_dir,
@@ -1538,6 +1543,12 @@ async function initWithMode(mode: Mode) {
         })
         mode.installed_core_version = coreVersion
         serviceStatus = await getServiceStatus()
+        // Windows used to change ImagePath without stopping the process; if the
+        // service is still Running after update, bounce so new argv take effect.
+        if (serviceStatus === 'Running') {
+          await bounceService()
+          serviceStatus = await getServiceStatus()
+        }
       }
       mode.file_log_level = preferredLogLevel
       if (serviceStatus === 'Stopped') {
