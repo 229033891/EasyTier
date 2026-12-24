@@ -239,6 +239,7 @@ normalize_host_input() {
   [[ -n "$raw" ]] || { echo ""; return 0; }
 
   # Full tunnel / HTTP URL → extract host only (never leave scheme like "udp").
+  # Still accept legacy `tcp://` here for host extraction; dial/listen no longer support it.
   if [[ "$raw" =~ ^(https?|udp|tcp|ws|wss):// ]]; then
     parse_config_server_url "$raw"
     echo "${CS_HOST}"
@@ -315,6 +316,7 @@ parse_config_server_url() {
 
 # First dialable scheme from comma list (client URLs must be single-scheme).
 # `api-ws` / `api_ws` are server-only; skip them so `udp,api-ws` → `udp`.
+# `tcp` was removed from config-server; skip so stale install options do not emit tcp://.
 # Empty string means only api-ws (or empty spec) — use build_api_ws_client_url.
 primary_config_scheme() {
   local spec="${1:-$CONFIG_PROTOCOL}"
@@ -324,7 +326,7 @@ primary_config_scheme() {
   for proto in "${protos[@]}"; do
     proto="$(printf '%s' "$proto" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
     case "$proto" in
-      ""|api-ws|api_ws) continue ;;
+      ""|api-ws|api_ws|tcp) continue ;;
       *)
         echo "$proto"
         return 0
@@ -364,7 +366,7 @@ build_api_ws_client_url() {
   fi
 }
 
-# Build udp|tcp/ws|wss://host[:port]/[__et_ws/]token (brackets IPv6).
+# Build udp|ws|wss://host[:port]/[__et_ws/]token (brackets IPv6).
 # protocol may be a list → uses primary. If the list is only api-ws,
 # builds the API-path WebSocket URL instead. Default ports (ws:80, wss:443)
 # are omitted from the URL.
@@ -719,7 +721,7 @@ parse_config_protocol_needs() {
     proto="$(printf '%s' "$proto" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
     case "$proto" in
       udp) NEED_CONFIG_UDP=1 ;;
-      tcp|ws|wss) NEED_CONFIG_TCP=1 ;;
+      ws|wss) NEED_CONFIG_TCP=1 ;;
       api-ws|api_ws) ;; # rides on API / nginx 443
     esac
   done
@@ -775,7 +777,7 @@ print_firewall_port_hint() {
     echo "  UDP ${CONFIG_PORT}     配置下发（显式启用了 udp）"
   fi
   if (( NEED_CONFIG_TCP )); then
-    echo "  TCP ${CONFIG_PORT}     配置下发（显式启用了 tcp/独立 ws）"
+    echo "  TCP ${CONFIG_PORT}     配置下发（显式启用了独立 ws）"
   fi
   if config_protocol_has_api_ws; then
     if [[ "$NGINX_HTTPS_PROXY" == "yes" ]]; then
@@ -834,7 +836,7 @@ configure_ufw_rules() {
     log "UFW: 已放行 TCP ${API_PORT}"
   fi
 
-  # 支持 udp,tcp 等多协议；与 Web 同端口时 ufw_rule_exists 会跳过重复
+  # 支持 udp,ws 等多协议；与 Web 同端口时 ufw_rule_exists 会跳过重复
   if (( NEED_CONFIG_UDP )); then
     if ! ufw_rule_exists "${CONFIG_PORT}/udp"; then
       ufw allow "${CONFIG_PORT}/udp" comment 'EasyTier Config UDP'
@@ -1450,7 +1452,7 @@ validate_server_ports() {
     for proto in "${protos[@]}"; do
       proto="$(printf '%s' "$proto" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
       case "$proto" in
-        tcp|ws|wss)
+        ws|wss)
           err "Web/API（TCP ${API_PORT}）与配置下发（${proto} ${CONFIG_PORT}）同端口会冲突；请改端口，或改用 udp,api-ws（api-ws 挂在 API 口）"
           exit 1
           ;;
@@ -1485,6 +1487,7 @@ apply_defaults() {
     validate_admin_password "$ADMIN_PASSWORD"
   elif [[ "$MODE" == "client" ]]; then
     # Allow pasting a full config-server URL into --server-host
+    # (legacy tcp:// still parsed for host/port/token; dial scheme is rewritten below)
     if [[ "$SERVER_HOST" =~ ^(udp|tcp|ws|wss):// ]]; then
       parse_config_server_url "$SERVER_HOST"
       if [[ -n "$CS_HOST" ]]; then SERVER_HOST="$CS_HOST"; fi
@@ -1495,7 +1498,14 @@ apply_defaults() {
       elif [[ "$CS_SCHEME" == "ws" ]]; then
         CONFIG_PORT="80"
       fi
-      if [[ -n "$CS_SCHEME" ]]; then CONFIG_PROTOCOL="$CS_SCHEME"; fi
+      if [[ -n "$CS_SCHEME" ]]; then
+        # Legacy tcp:// config-server URLs migrate to wss (current console default).
+        if [[ "$CS_SCHEME" == "tcp" ]]; then
+          CONFIG_PROTOCOL="wss"
+        else
+          CONFIG_PROTOCOL="$CS_SCHEME"
+        fi
+      fi
       if [[ -n "$CS_TOKEN" ]]; then CONFIG_TOKEN="$CS_TOKEN"; fi
     else
       # Client dial URL must be single-scheme; collapse listen lists like udp,api-ws
@@ -1742,7 +1752,13 @@ _parse_core_config_server() {
   if [[ -n "$CS_HOST" ]]; then SERVER_HOST="$CS_HOST"; fi
   if [[ "$apply_listen" == "yes" ]]; then
     if [[ -n "$CS_PORT" ]]; then CONFIG_PORT="$CS_PORT"; fi
-    if [[ -n "$CS_SCHEME" ]]; then CONFIG_PROTOCOL="$CS_SCHEME"; fi
+    if [[ -n "$CS_SCHEME" ]]; then
+      if [[ "$CS_SCHEME" == "tcp" ]]; then
+        CONFIG_PROTOCOL="wss"
+      else
+        CONFIG_PROTOCOL="$CS_SCHEME"
+      fi
+    fi
   fi
   if [[ -n "$CS_TOKEN" ]]; then CONFIG_TOKEN="$CS_TOKEN"; fi
   return 0
@@ -2951,7 +2967,7 @@ prompt_interactive() {
     read -rp "配置协议（推荐 api-ws；可逗号多选）[${CONFIG_PROTOCOL}]: " p; [[ -n "$p" ]] && CONFIG_PROTOCOL="$p"
     parse_config_protocol_needs
     if (( NEED_CONFIG_UDP || NEED_CONFIG_TCP )); then
-      read -rp "配置下发端口（独立 udp/tcp/ws 口）[${CONFIG_PORT}]: " p
+      read -rp "配置下发端口（独立 udp/ws 口）[${CONFIG_PORT}]: " p
       [[ -n "$p" ]] && CONFIG_PORT="$p"
     else
       # Pure api-ws: config WebSocket shares the API listen port — no dedicated config socket.
@@ -3018,7 +3034,7 @@ prompt_interactive() {
     client_proto_default="$(primary_config_scheme)"
     # Server default is api-ws → clients dial wss (via HTTPS) or ws (direct).
     [[ -n "$client_proto_default" ]] || client_proto_default="wss"
-    read -rp "客户端连接协议 wss/ws/udp/tcp [${client_proto_default}]: " p
+    read -rp "客户端连接协议 wss/ws/udp [${client_proto_default}]: " p
     if [[ -n "$p" ]]; then
       CONFIG_PROTOCOL="$p"
     else
@@ -3033,7 +3049,7 @@ prompt_interactive() {
         read -rp "配置下发端口（控制台 API 口）[${API_PORT}]: " p
         [[ -n "$p" ]] && CONFIG_PORT="$p" || CONFIG_PORT="$API_PORT"
         ;;
-      udp|tcp)
+      udp)
         read -rp "配置下发端口 [${CONFIG_PORT}]: " p
         [[ -n "$p" ]] && CONFIG_PORT="$p"
         ;;

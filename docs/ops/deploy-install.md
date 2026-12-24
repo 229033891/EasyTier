@@ -147,7 +147,7 @@ sudo bash script/install.sh install --mode client --auto \
 ```bash
 sudo bash script/install.sh install --mode client --auto \
   --server-host 'wss://et.example.com/__et_ws/admin'
-# 旧用法（仅服务端仍开 udp/tcp 时）：udp://et.example.com:22020/admin
+# 旧用法（仅服务端仍开 udp 时）：udp://et.example.com:22020/admin（tcp:// 已移除）
 ```
 ## 常用操作
 

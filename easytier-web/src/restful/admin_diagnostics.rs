@@ -1061,7 +1061,7 @@ mod tests {
     #[test]
     fn join_list_empty_is_language_neutral_none_token() {
         assert_eq!(join_list(&[]), "none");
-        assert_eq!(join_list(&["udp".into(), "tcp".into()]), "udp,tcp");
+        assert_eq!(join_list(&["udp".into(), "ws".into()]), "udp,ws");
     }
 
     fn intent_with_protocol(spec: &str, api_listen: &str) -> RuntimeIntentSnapshot {
@@ -1097,8 +1097,8 @@ mod tests {
             vec![22020, 22021]
         );
 
-        let legacy = intent_with_protocol("udp,tcp", "0.0.0.0:22020");
-        assert_eq!(expected_config_server_ports(&legacy), vec![22020]);
+        let udp = intent_with_protocol("udp", "0.0.0.0:22020");
+        assert_eq!(expected_config_server_ports(&udp), vec![22020]);
     }
 
     #[test]

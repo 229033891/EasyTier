@@ -56,9 +56,8 @@ const configServerSchemeOptions = computed(() => {
     label: t(`config-server.scheme_${value}`),
     value,
   }))
-  // Keep showing legacy udp/tcp only when an existing saved URL still uses them.
-  if ((csScheme.value === 'udp' || csScheme.value === 'tcp')
-    && !options.some(o => o.value === csScheme.value)) {
+  // Keep showing legacy udp only when an existing saved URL still uses it.
+  if (csScheme.value === 'udp' && !options.some(o => o.value === csScheme.value)) {
     options.push({
       label: t(`config-server.scheme_${csScheme.value}`),
       value: csScheme.value,
@@ -83,6 +82,10 @@ function applyPartsToForm(url: string) {
       csHost.value = ''
       csPort.value = ''
       csToken.value = ''
+      // Drop removed / unusable schemes (e.g. tcp://host:22020) so save cannot
+      // keep a dead config-server endpoint.
+      if (url.trim())
+        configServerUrl.value = ''
       return
     }
     csScheme.value = parts.scheme

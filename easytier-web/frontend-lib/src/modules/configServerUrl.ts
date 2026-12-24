@@ -4,13 +4,13 @@ export const CONFIG_SERVER_WS_PATH_PREFIX = '__et_ws'
 /** Default plain-`ws` port when API and config share the console port. */
 export const CONFIG_SERVER_DEFAULT_PORT = 22020
 
-/** Schemes offered in the GUI. Legacy `udp`/`tcp` remain parseable only. */
-export type ConfigServerScheme = 'wss' | 'ws' | 'udp' | 'tcp'
+/** Schemes offered in the GUI. Legacy `udp` remains parseable only. */
+export type ConfigServerScheme = 'wss' | 'ws' | 'udp'
 
 /** Protocols shown in the config-server form (WebSocket only). */
 export const CONFIG_SERVER_SCHEMES: ConfigServerScheme[] = ['wss', 'ws']
 
-const CONFIG_SERVER_PARSE_SCHEMES: ConfigServerScheme[] = ['wss', 'ws', 'udp', 'tcp']
+const CONFIG_SERVER_PARSE_SCHEMES: ConfigServerScheme[] = ['wss', 'ws', 'udp']
 
 export const CONFIG_SERVER_DEFAULT_SCHEME: ConfigServerScheme = 'wss'
 
@@ -28,7 +28,6 @@ export function defaultPortForScheme(scheme: ConfigServerScheme): number | undef
       return undefined
     case 'ws':
     case 'udp':
-    case 'tcp':
       return CONFIG_SERVER_DEFAULT_PORT
   }
 }

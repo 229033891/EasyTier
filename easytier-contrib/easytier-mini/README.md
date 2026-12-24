@@ -47,11 +47,12 @@ easytier-mini --config mini.toml
 `-c` is accepted as the short form of `--config`.
 
 Start it as an EasyTier Web managed node with a complete config-server URL
-(pick one scheme; the console defaults to listening on both UDP and TCP):
+(prefer `wss` via the console HTTPS entry; `udp` remains a limited-network fallback):
 
 ```sh
-easytier-mini --config-server udp://config.example.com:22020/TOKEN
-# or: --config-server tcp://config.example.com:22020/TOKEN
+easytier-mini --config-server wss://config.example.com/__et_ws/TOKEN
+# or: --config-server ws://127.0.0.1:22020/__et_ws/TOKEN
+# or: --config-server udp://config.example.com:22020/TOKEN
 ```
 
 `--machine-id`, `--hostname`, and `--secure-mode` match the full client's Web

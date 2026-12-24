@@ -44,4 +44,8 @@ describe('configServerUrl', () => {
       'wss://et.example.com/__et_ws/admin',
     )
   })
+
+  it('no longer parses removed tcp config-server urls', () => {
+    expect(parseConfigServerUrl('tcp://127.0.0.1:22020/admin')).toBeNull()
+  })
 })

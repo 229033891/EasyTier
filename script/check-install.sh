@@ -65,7 +65,7 @@ assert_eq() {
 }
 
 assert_eq "$(normalize_host_input 'udp://example.com:22020/admin')" "example.com" "udp URL host"
-assert_eq "$(normalize_host_input 'tcp://[2001:db8::1]:22020/tok')" "2001:db8::1" "tcp IPv6 URL host"
+assert_eq "$(normalize_host_input 'ws://[2001:db8::1]:22020/tok')" "2001:db8::1" "ws IPv6 URL host"
 assert_eq "$(normalize_host_input '2001:db8::1')" "2001:db8::1" "bare IPv6"
 assert_eq "$(normalize_host_input 'https://a.b/c')" "a.b" "https host"
 assert_eq "$(normalize_host_input 'host.example:443')" "host.example" "host:port"
@@ -76,7 +76,7 @@ assert_eq "$CS_PORT" "22020" "parse port"
 assert_eq "$CS_TOKEN" "admin" "parse token"
 assert_eq "$CS_SCHEME" "udp" "parse scheme"
 
-parse_config_server_url '"tcp://[2001:db8::2]:22020/my.token"'
+parse_config_server_url '"udp://[2001:db8::2]:22020/my.token"'
 assert_eq "$CS_HOST" "2001:db8::2" "quoted IPv6 host"
 assert_eq "$CS_TOKEN" "my.token" "quoted token"
 
@@ -92,7 +92,7 @@ assert_eq "$CS_TOKEN" "my-token" "parse ws token after __et_ws prefix"
 
 assert_eq "$(build_config_server_url udp 2001:db8::1 22020 admin)" \
   "udp://[2001:db8::1]:22020/admin" "build IPv6 URL"
-assert_eq "$(build_config_server_url 'udp,tcp' example.com 22020 admin)" \
+assert_eq "$(build_config_server_url 'udp,ws' example.com 22020 admin)" \
   "udp://example.com:22020/admin" "build from listen list"
 assert_eq "$(build_config_server_url wss et.example.com 443 admin)" \
   "wss://et.example.com/__et_ws/admin" "build wss URL omits 443"
@@ -106,9 +106,11 @@ API_PORT=22020
 NGINX_HTTPS_PROXY=no
 assert_eq "$(build_config_server_url 'api-ws' example.com 22020 admin)" \
   "ws://example.com:22020/__et_ws/admin" "build api-ws client URL"
-assert_eq "$(primary_config_scheme 'tcp,ws')" "tcp" "primary scheme"
+assert_eq "$(primary_config_scheme 'ws,api-ws')" "ws" "primary scheme"
 assert_eq "$(primary_config_scheme 'udp,api-ws')" "udp" "primary skips api-ws"
 assert_eq "$(primary_config_scheme 'api-ws')" "" "api-ws-only has no dial scheme"
+assert_eq "$(primary_config_scheme 'tcp')" "" "removed tcp has no dial scheme"
+assert_eq "$(primary_config_scheme 'tcp,api-ws')" "" "removed tcp skipped before api-ws"
 
 validate_config_token admin || { echo "[fail] validate admin" >&2; fail=1; }
 if validate_config_token 'bad token'; then
@@ -137,7 +139,7 @@ grep -q 'parse_config_protocol_needs' "$TARGET" || {
   fail=1
 }
 grep -q 'format_config_firewall_ports' "$TARGET" || {
-  echo "[fail] 缺少 format_config_firewall_ports（udp,tcp 防火墙提示）" >&2
+  echo "[fail] 缺少 format_config_firewall_ports（udp,ws 防火墙提示）" >&2
   fail=1
 }
 
@@ -149,11 +151,15 @@ HELPERS_FW="$(awk '
 eval "$HELPERS_FW"
 CONFIG_PORT=22020
 API_PORT=22020
-CONFIG_PROTOCOL='udp,tcp'
+CONFIG_PROTOCOL='udp,ws'
 parse_config_protocol_needs
-assert_eq "$NEED_CONFIG_UDP" "1" "udp,tcp needs udp"
-assert_eq "$NEED_CONFIG_TCP" "1" "udp,tcp needs tcp"
-assert_eq "$(format_config_firewall_ports)" "UDP 22020, TCP 22020" "udp,tcp firewall hint"
+assert_eq "$NEED_CONFIG_UDP" "1" "udp,ws needs udp"
+assert_eq "$NEED_CONFIG_TCP" "1" "udp,ws needs ws TCP"
+assert_eq "$(format_config_firewall_ports)" "UDP 22020, TCP 22020" "udp,ws firewall hint"
+CONFIG_PROTOCOL='tcp'
+parse_config_protocol_needs
+assert_eq "$NEED_CONFIG_UDP" "0" "removed tcp no longer needs udp"
+assert_eq "$NEED_CONFIG_TCP" "0" "removed tcp no longer opens config TCP"
 CONFIG_PROTOCOL='udp'
 parse_config_protocol_needs
 assert_eq "$NEED_CONFIG_UDP" "1" "udp-only needs udp"

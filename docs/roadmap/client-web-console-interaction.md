@@ -28,7 +28,7 @@
 ## 2. 交互现状（摘要）
 
 ```text
-Client (--config-server udp|tcp|ws://host:22020/<token>)
+Client (--config-server udp|ws|wss://host:22020/<token>)
   → 拨号：配置 scheme 优先，失败后 udp↔tcp 自动降级（ws/wss 不改写）
   → WebClient 心跳（默认 3.5s / 15s）
   → easytier-web ClientManager（会话按 machine_id + session_epoch 接管；client_url 作路由键）
@@ -40,8 +40,8 @@ Client (--config-server udp|tcp|ws://host:22020/<token>)
 
 | 环节 | 关键行为 | 代码锚点（易漂移） |
 |------|----------|-------------------|
-| 拨号 | 单一 URL 重试（已去掉 `udp↔tcp` 自动降级）；`ws/wss` 单段 path 自动补 `/__et_ws/` | `config_server_dial_candidates` / `dial_config_server_with_scheme_fallback`；`ConfigServerConnector`（native + WASI） |
-| 服务端监听 | 默认 `api-ws`（API `/__et_ws`，无 config UDP） | `easytier-web/src/main.rs` `--config-server-protocol` |
+| 拨号 | 单一 URL 重试（已去掉 `udp↔tcp` 自动降级；`tcp` 协议已移除）；`ws/wss` 单段 path 自动补 `/__et_ws/` | `config_server_dial_candidates` / `dial_config_server_with_scheme_fallback`；`ConfigServerConnector`（native + WASI） |
+| 服务端监听 | 默认 `api-ws`（API `/__et_ws`，无 config UDP；`tcp` 已移除） | `easytier-web/src/main.rs` `--config-server-protocol` |
 | 重试退避 | 拨号失败指数退避；会话结束轻度升级（1→2→4→8s）+ 抖动，会话稳定运行 ≥15s 后计数清零 | `web_client_routine`：`next_backoff` / `session_end_reconnect_delay` / `note_session_end`（`STABLE_SESSION_UPTIME`） |
 | 会话索引 | **机器维度已是主索引**（`user_clients_map`）；`ClientInfo.previous_client_urls` 保留换端口旧 URL；`client_sessions` 仍按 `client_url` 键 | `storage.rs`；`ClientManager::get_session_by_machine_id` / `list_machine_by_user_id` |
 | 会话接管 | 按 `session_epoch` 单调接管，旧 epoch 不覆盖新 epoch | `storage.rs` `bind_managed_runtime_state` / `update_session_client` / `is_session_superseded` |
@@ -51,7 +51,7 @@ Client (--config-server udp|tcp|ws://host:22020/<token>)
 | 管理 RPC 超时 | 轻量查询 5000ms；**collect 读路径 15000ms（S11）**；写操作 60000ms | `rpc_timeout.rs`：fast 5s / probe 15s（`collect_network_info` + soft-start 健康探针）/ slow 60s（run/delete/patch 等）；proxy-rpc 同分级（`restful/rpc.rs`） |
 | 断开会话 | 断开即停掉该机器**全部**存活会话（含 NAT 换端口后残留的旧 URL 隧道） | `ClientManager::disconnect_session_by_machine_id`；REST `DELETE /api/.../session/{user}/{machine}` |
 
-说明：服务端默认双听已缓解**新装** scheme 不匹配；客户端另有 `udp↔tcp` 运行时降级。`ws`/`wss` 写错或双向都不通时仍会失败。
+说明：服务端默认 `api-ws` 已覆盖常见接入；客户端无运行时 scheme 降级，`tcp` 已从服务端与客户端移除，`ws`/`wss` 写错或网络不通时会失败。
 
 ---
 
@@ -80,9 +80,9 @@ Client (--config-server udp|tcp|ws://host:22020/<token>)
 #### P0-3 客户端无协议自动降级
 
 - **现象**：URL 单 scheme；对端只听另一种或防火墙只通一边时，退避重试同一 scheme，永不切换。
-- **现状（客户端降级已落地）**：
-  1. 拨号失败 / 单候选超时后尝试对端常见 scheme（**udp↔tcp**；`ws`/`wss`/`ring` 不改写）。
-  2. 实现：`dial_config_server_with_scheme_fallback`（每候选约 9s，落在外层 20s 安全网内）；native `ConfigServerConnector` + WASI 共用。
+- **现状（历史降级已移除，`tcp` 已删除）**：
+  1. 拨号只重试配置的单一 URL，不再做 `udp↔tcp` 自动降级；服务端与客户端均不再支持 `tcp://`（仅 `ws`/`wss`/`udp`）。
+  2. 实现：`dial_config_server_with_scheme_fallback`（仅 sticky 排序，单候选）；native `ConfigServerConnector` + WASI 共用。
 - **剩余（可选）**：服务端心跳广告 `listening_schemes`（控制台诊断已有 `config_server_listening_schemes()`，**尚未**下发）；文档/诊断继续强调服务端双听。
 - **兼容**：纯客户端运行时行为，**不改**配置 URL 格式、不改 web 协议；需发节点/GUI 生效。
 
@@ -227,6 +227,7 @@ Client (--config-server udp|tcp|ws://host:22020/<token>)
 | 2026-10-10 | 复核修正（§5 精确化）：Start 确认经 footer 可达、`confirmRunNetwork` 死代码待决；P1-2 对话框就绪但控制台路由无冲突产生源；P1-1 补 null 基线跃迁剩余项；`connecting_detail` 为 proto 新增可选字段（`GetConfigServerStatusResponse` #4，前后兼容，不属必选协议变更） |
 | 2026-10-11 | 修复复核发现的三处问题：① webhook 建联漏写 `route_bind`，NAT 换端口后旧隧道被路由选中（补 `set_route_bind` + 回归测试）；② `disconnect_session_by_machine_id` 只停最高 epoch 会话，导致 `DELETE` 返回 204 但旧 URL 隧道残留、下次 RPC 回落旧隧道（改为停该机器全部存活会话，候选 URL 上绑定到其他机器的会话跳过）；③ reconcile 慢 RPC 改用 60s 慢控制器（`slow_rpc_controller`），文档 §2「管理 RPC 超时」行与 P1-4 退避描述同步（15s 稳定后计数清零） |
 | 2026-10-16 | 阶段 G（S10–S13）：状态页 collect 单飞、读超时 15s、状态轮询 5s、设备/网络列表页轮询 5s；见 §5 阶段 G；待现网验收 |
+| 2026-12-24 | 删除 config-server `tcp` 协议：服务端 `--config-server-protocol` 仅保留 `udp`/`ws`/`api-ws`（传 `tcp` 报错），客户端不再接受 `tcp://`（`ws`/`wss`/`udp`）；现网客户端已全部迁至 `wss` |
 
 ---
 

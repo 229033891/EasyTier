@@ -127,7 +127,7 @@ impl WebClientHooks for DefaultHooks {}
 struct ConfigServerConnector {
     url: Url,
     connector: ManualTunnelConnector<NativeInstanceHost>,
-    /// Last scheme that connected (sticky udp↔tcp preference across reconnects).
+    /// Last scheme that connected (sticky scheme preference across reconnects).
     preferred_scheme: std::sync::Mutex<Option<String>>,
 }
 

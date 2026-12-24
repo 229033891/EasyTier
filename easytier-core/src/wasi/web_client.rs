@@ -313,9 +313,8 @@ impl WasiWebClientRuntime {
         config: WasiWebClientCreateConfig,
         process_runtime: Arc<CoreProcessRuntime>,
     ) -> anyhow::Result<Self> {
-        let endpoint = ConfigServerEndpoint::parse(&config.endpoint, |url| {
-            matches!(url.scheme(), "tcp" | "udp")
-        })?;
+        let endpoint =
+            ConfigServerEndpoint::parse(&config.endpoint, |url| matches!(url.scheme(), "udp"))?;
         let machine_id = uuid::Uuid::parse_str(&config.machine_id)?;
         let runtime_driver = RuntimeDriver::default();
         let park_driver = runtime_driver.clone();

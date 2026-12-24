@@ -1375,7 +1375,6 @@ config-server:
   scheme_wss: wss (recommended)
   scheme_ws: ws (local / direct)
   scheme_udp: udp (legacy; do not select)
-  scheme_tcp: tcp (legacy; do not select)
   host: Host
   host_placeholder: Domain or IP (or paste a full URL)
   port: Port

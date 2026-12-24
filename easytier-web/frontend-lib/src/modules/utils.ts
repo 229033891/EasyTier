@@ -420,7 +420,7 @@ export interface DeviceInfo {
     display_name?: string;
     /** Display form of the config-server address (host:port). */
     public_ip: string;
-    /** Original machine client_url (e.g. tcp://host:22020); tooltip / search haystack. */
+    /** Original machine client_url (e.g. wss://host/__et_ws/token); tooltip / search haystack. */
     client_url?: string;
     running_network_count: number;
     report_time: string;

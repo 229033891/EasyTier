@@ -1369,7 +1369,6 @@ config-server:
   scheme_wss: wss（推荐）
   scheme_ws: ws（本机/直连）
   scheme_udp: udp（旧，勿新选）
-  scheme_tcp: tcp（旧，勿新选）
   host: 主机
   host_placeholder: 域名或 IP（也可粘贴完整 URL）
   port: 端口

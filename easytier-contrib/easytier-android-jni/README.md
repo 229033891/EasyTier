@@ -198,10 +198,11 @@ String response = EasyTierJNI.callJsonRpc(
 `RuntimeException`。
 
 ```java
-// 任选 udp:// 或 tcp://（控制台默认同时监听两者；客户端 URL 只能写一种协议）
+// Prefer wss:// (HTTPS entry); udp:// is a limited-network fallback. tcp:// was removed.
 EasyTierJNI.startConfigServerClient(
-    "udp://user:token@console.example:22020",
-    // 或 "tcp://user:token@console.example:22020"
+    "wss://console.example/__et_ws/user",
+    // or "ws://127.0.0.1:22020/__et_ws/user"
+    // or "udp://console.example:22020/user"
     "android-host",
     machineId,
     true,

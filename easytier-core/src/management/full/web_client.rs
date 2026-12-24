@@ -224,7 +224,7 @@ async fn connect_config_server(
 /// Path prefix for config-server WebSocket on the API listener (`api-ws`).
 pub const CONFIG_SERVER_WS_PATH_PREFIX: &str = "__et_ws";
 
-/// Default UDP/TCP (and plain `ws`) config-server port — matches `easytier-web -c`.
+/// Default UDP/ws config-server port — matches `easytier-web -c`.
 pub const CONFIG_SERVER_DEFAULT_PORT: u16 = 22020;
 
 /// Normalized config-server endpoint and authentication token.
@@ -239,7 +239,7 @@ impl ConfigServerEndpoint {
         let normalized = normalize_config_server_input(input)?;
         let endpoint = Url::parse(&normalized)
             .map_err(|error| anyhow::anyhow!("failed to parse config server URL: {error}"))?;
-        if !supports_scheme(&endpoint) {
+        if !supports_config_server_scheme(endpoint.scheme()) || !supports_scheme(&endpoint) {
             anyhow::bail!("unsupported config server scheme: {}", endpoint.scheme());
         }
 
@@ -271,6 +271,14 @@ impl ConfigServerEndpoint {
     }
 }
 
+/// Config-server transport schemes supported by the console and clients.
+///
+/// `ws`/`wss` are WebSocket (TLS terminated by a reverse proxy for `wss`);
+/// `udp` remains as a legacy/limited-network fallback. `tcp` was removed.
+pub fn supports_config_server_scheme(scheme: &str) -> bool {
+    matches!(scheme, "ws" | "wss" | "udp")
+}
+
 /// Build a config-server URL from parts (`ws`/`wss` get `/__et_ws/<token>`).
 pub fn build_config_server_url(
     scheme: &str,
@@ -287,7 +295,7 @@ pub fn build_config_server_url(
     if token.is_empty() {
         anyhow::bail!("empty token");
     }
-    if !matches!(scheme.as_str(), "udp" | "tcp" | "ws" | "wss") {
+    if !supports_config_server_scheme(&scheme) {
         anyhow::bail!("unsupported config server scheme: {scheme}");
     }
 
@@ -1698,6 +1706,20 @@ mod tests {
 
         let v6 = build_config_server_url("ws", "::1", Some(22020), "t").unwrap();
         assert_eq!(v6.as_str(), "ws://[::1]:22020/__et_ws/t");
+
+        // `tcp` config-server transport was removed on both server and client.
+        assert!(build_config_server_url("tcp", "127.0.0.1", Some(22020), "admin").is_err());
+    }
+
+    #[test]
+    fn endpoint_rejects_removed_tcp_scheme() {
+        let error =
+            ConfigServerEndpoint::parse("tcp://127.0.0.1:22020/admin", |_| true).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported config server scheme: tcp")
+        );
     }
 
     #[test]

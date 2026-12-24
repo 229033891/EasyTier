@@ -94,18 +94,21 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> anyhow::Result<Comman
     Ok(Command::Run(options))
 }
 
-fn require_tcp_or_udp(scheme: &str, source: &str) -> anyhow::Result<()> {
+fn require_config_server_scheme(scheme: &str) -> anyhow::Result<()> {
     match scheme {
-        "tcp" | "udp" => Ok(()),
+        "ws" | "wss" | "udp" => Ok(()),
+        "tcp" => {
+            anyhow::bail!("config server scheme tcp:// was removed; use wss://, ws://, or udp://")
+        }
         scheme => anyhow::bail!(
-            "{source} uses unsupported tunnel scheme {scheme:?}; easytier-mini supports only tcp:// and udp://"
+            "config server uses unsupported scheme {scheme:?}; use wss://, ws://, or udp://"
         ),
     }
 }
 
 fn validate_config_server(config_server: &str) -> anyhow::Result<()> {
     let endpoint = parse_config_server_endpoint(config_server)?;
-    require_tcp_or_udp(endpoint.connect_url().scheme(), "config server")
+    require_config_server_scheme(endpoint.connect_url().scheme())
 }
 
 struct MiniWebClientHooks;
@@ -233,8 +236,11 @@ mod tests {
     }
 
     #[test]
-    fn accepts_tcp_udp_config_server() {
+    fn accepts_ws_udp_config_server_and_rejects_tcp() {
         assert!(validate_config_server("udp://127.0.0.1:22020/token").is_ok());
+        assert!(validate_config_server("wss://et.example.com/__et_ws/token").is_ok());
+        assert!(validate_config_server("ws://127.0.0.1:22020/__et_ws/token").is_ok());
+        assert!(validate_config_server("tcp://127.0.0.1:22020/token").is_err());
         assert!(validate_config_server("quic://127.0.0.1:22020/token").is_err());
     }
 
