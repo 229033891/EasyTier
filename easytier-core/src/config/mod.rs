@@ -28,9 +28,19 @@ pub use protocol_preference::{
     preference_candidate_urls, protocol_preference_sort_key, rewrite_url_scheme,
 };
 
+// First two entries are always sampled for NAT detect; prefer public IP:port so
+// detection still works when system/MagicDNS hostname lookup is slow or broken.
 pub(crate) const DEFAULT_UDP_STUN_SERVERS: &[&str] = &[
-    "txt:stun.easytier.cn",
+    "74.125.250.129:19302", // stun.l.google.com
+    "162.159.207.0:3478",   // stun.cloudflare.com
+    "111.206.174.2:3478",   // stun.miwifi.com
+    "124.222.110.82:3478",  // stun.qq.com
+    "106.12.251.52:3478",   // stun.chat.bilibili.com
+    "stun.l.google.com:19302",
+    "stun1.l.google.com:19302",
+    "stun.cloudflare.com:3478",
     "stun.miwifi.com",
+    "stun.qq.com",
     "stun.chat.bilibili.com",
     "stun.hitv.com",
 ];
@@ -43,7 +53,12 @@ pub(crate) const DEFAULT_TCP_STUN_SERVERS: &[&str] = &[
     "stun.voip.blackberry.com",
     "stun.radiojar.com",
 ];
-pub(crate) const DEFAULT_UDP_V6_STUN_SERVERS: &[&str] = &["txt:stun-v6.easytier.cn"];
+pub(crate) const DEFAULT_UDP_V6_STUN_SERVERS: &[&str] = &[
+    "[2001:4860:4864:5:8000::1]:19302", // stun.l.google.com
+    "[2606:4700:49::]:3478",            // stun.cloudflare.com
+    "stun.l.google.com:19302",
+    "stun.cloudflare.com:3478",
+];
 
 pub(crate) fn default_stun_servers(servers: &[&str]) -> Vec<String> {
     servers.iter().map(ToString::to_string).collect()
