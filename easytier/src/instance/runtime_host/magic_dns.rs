@@ -1,6 +1,8 @@
 use cidr::Ipv4Inet;
 use easytier_core::instance::CorePacketPlane;
 #[cfg(feature = "magic-dns")]
+use std::time::Duration;
+#[cfg(feature = "magic-dns")]
 use tokio::task::JoinHandle;
 #[cfg(feature = "magic-dns")]
 use tokio_util::sync::CancellationToken;
@@ -8,6 +10,12 @@ use tokio_util::sync::CancellationToken;
 use crate::common::global_ctx::ArcGlobalCtx;
 #[cfg(feature = "magic-dns")]
 use crate::instance::dns_server::{MAGIC_DNS_FAKE_IP, runner::DnsRunner};
+
+/// Cap cooperative MagicDNS shutdown so a stuck `ipconfig` / registry close
+/// cannot block TUN teardown indefinitely. Residual fake-IP DNS is still
+/// stripped afterwards by `cleanup_tun_leftovers`.
+#[cfg(feature = "magic-dns")]
+const MAGIC_DNS_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(super) struct MagicDnsRuntime {
@@ -81,8 +89,21 @@ impl MagicDnsRuntime {
     pub(super) async fn stop(&mut self) {
         if let Some(mut active) = self.active.take() {
             active.cancel.cancel();
-            if let Some(task) = active.task.take() {
-                let _ = task.await;
+            if let Some(mut task) = active.task.take() {
+                tokio::select! {
+                    biased;
+                    res = &mut task => {
+                        let _ = res;
+                    }
+                    _ = tokio::time::sleep(MAGIC_DNS_STOP_TIMEOUT) => {
+                        tracing::warn!(
+                            timeout = ?MAGIC_DNS_STOP_TIMEOUT,
+                            "MagicDNS clean_env timed out; aborting task (residual DNS strip still runs on TUN cleanup)"
+                        );
+                        task.abort();
+                        let _ = task.await;
+                    }
+                }
             }
         }
     }

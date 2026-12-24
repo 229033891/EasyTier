@@ -7,7 +7,7 @@ use winreg::RegKey;
 use crate::common::ifcfg::RegistryManager;
 use crate::instance::dns_server::MAGIC_DNS_FAKE_IP;
 
-use super::{OSConfig, SystemConfig};
+use super::{ClearFakeIpPlan, OSConfig, SystemConfig, plan_clear_fake_ip_nameserver};
 
 pub fn is_windows_10_or_better() -> io::Result<bool> {
     let hklm = winreg::enums::HKEY_LOCAL_MACHINE;
@@ -160,7 +160,7 @@ impl InterfaceControl {
         Ok(())
     }
 
-    /// Remove adapter DNS when it is (only) the MagicDNS fake IP.
+    /// Strip MagicDNS fake-IP entries from this adapter's NameServer lists.
     fn clear_fake_ip_nameserver(&self) {
         Self::clear_fake_ip_on_prefix(
             &self.interface_guid,
@@ -179,34 +179,21 @@ impl InterfaceControl {
         let Ok(value) = key.get_value::<String>("NameServer") else {
             return;
         };
-        let parts: Vec<&str> = value
-            .split(',')
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-            .collect();
-        if parts.is_empty() || !parts.iter().any(|part| *part == MAGIC_DNS_FAKE_IP) {
-            return;
-        }
-        if parts.iter().all(|part| *part == MAGIC_DNS_FAKE_IP) {
-            let _ = Self::delete_value(&key, "NameServer");
-            let _ = Self::delete_value(&key, "SearchList");
-            let _ = Self::delete_value(&key, "EnableMulticast");
-            return;
-        }
-        let filtered: Vec<&str> = parts
-            .iter()
-            .copied()
-            .filter(|part| *part != MAGIC_DNS_FAKE_IP)
-            .collect();
-        if filtered.is_empty() {
-            let _ = Self::delete_value(&key, "NameServer");
-            let _ = Self::delete_value(&key, "SearchList");
-            let _ = Self::delete_value(&key, "EnableMulticast");
-        } else if let Err(error) = key.set_value("NameServer", &filtered.join(",")) {
-            tracing::debug!(
-                ?error,
-                "failed to rewrite NameServer after stripping MagicDNS fake IP"
-            );
+        match plan_clear_fake_ip_nameserver(&value, MAGIC_DNS_FAKE_IP) {
+            ClearFakeIpPlan::Noop => {}
+            ClearFakeIpPlan::DeleteAll => {
+                let _ = Self::delete_value(&key, "NameServer");
+                let _ = Self::delete_value(&key, "SearchList");
+                let _ = Self::delete_value(&key, "EnableMulticast");
+            }
+            ClearFakeIpPlan::Rewrite(rewritten) => {
+                if let Err(error) = key.set_value("NameServer", &rewritten) {
+                    tracing::debug!(
+                        ?error,
+                        "failed to rewrite NameServer after stripping MagicDNS fake IP"
+                    );
+                }
+            }
         }
     }
 
