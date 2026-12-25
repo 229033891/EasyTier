@@ -110,10 +110,7 @@ fn physical_dns_io_should_pin() -> bool {
     let gate = PHYSICAL_DNS_IO_GATE
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match gate.degraded_until {
-        Some(until) if Instant::now() < until => false,
-        _ => true,
-    }
+    !matches!(gate.degraded_until, Some(until) if Instant::now() < until)
 }
 
 #[cfg(feature = "dns-resolver")]
@@ -932,7 +929,11 @@ impl RuntimeProvider for RuntimeDnsIoProvider {
             // pass `None` here because `direct_connect()` turns `None` into
             // `BindDev::Auto` which may auto-bind a TUN interface.
             let bind_device = if pin_physical {
-                Some(physical_dns_bind_device(server_addr).await.unwrap_or_default())
+                Some(
+                    physical_dns_bind_device(server_addr)
+                        .await
+                        .unwrap_or_default(),
+                )
             } else {
                 Some(String::new())
             };
@@ -979,7 +980,11 @@ impl RuntimeProvider for RuntimeDnsIoProvider {
             // See `connect_tcp`: `Some("")` disables interface binding; `None`
             // would fall through to `BindDev::Auto` on `direct_connect()`.
             let bind_device = if pin_physical {
-                Some(physical_dns_bind_device(server_addr).await.unwrap_or_default())
+                Some(
+                    physical_dns_bind_device(server_addr)
+                        .await
+                        .unwrap_or_default(),
+                )
             } else {
                 Some(String::new())
             };
@@ -1037,23 +1042,23 @@ impl RuntimeDnsResolver {
         let was_pinning = track_pin_health && physical_dns_io_should_pin();
         let resolver = Self::contextual_resolver(context);
         let lookup = resolver.lookup_ip(host.clone());
-        let (result, timed_out) = match tokio::time::timeout(HICKORY_LOOKUP_TIMEOUT, lookup).await
-        {
-            Ok(Ok(response)) => (Ok(response.iter().collect()), false),
-            Ok(Err(err)) => (
-                Err(err).with_context(|| {
-                    format!("contextual hickory lookup_ip failed, host: {host}")
-                }),
-                false,
-            ),
-            Err(_) => (
-                Err(anyhow::anyhow!(
-                    "contextual hickory lookup_ip timed out after {:?}, host: {host}",
-                    HICKORY_LOOKUP_TIMEOUT
-                )),
-                true,
-            ),
-        };
+        let (result, timed_out) =
+            match tokio::time::timeout(HICKORY_LOOKUP_TIMEOUT, lookup).await {
+                Ok(Ok(response)) => (Ok(response.iter().collect()), false),
+                Ok(Err(err)) => (
+                    Err(err).with_context(|| {
+                        format!("contextual hickory lookup_ip failed, host: {host}")
+                    }),
+                    false,
+                ),
+                Err(_) => (
+                    Err(anyhow::anyhow!(
+                        "contextual hickory lookup_ip timed out after {:?}, host: {host}",
+                        HICKORY_LOOKUP_TIMEOUT
+                    )),
+                    true,
+                ),
+            };
         if track_pin_health {
             // Only a wall-clock timeout strongly indicates a pin blackhole.
             // NXDOMAIN / upstream ServFail / Io errors must not open the
@@ -1621,8 +1626,13 @@ mod tests {
         assert_eq!(ips, vec!["192.168.10.201".parse::<IpAddr>().unwrap()]);
 
         // Search domains from system DNS must survive upstream filtering.
-        let mut with_search = ResolverConfig::from_name_servers(vec![NameServerConfig::udp(fake_ip)]);
-        with_search.add_search("corp.internal.".parse::<hickory_proto::rr::Name>().unwrap());
+        let mut with_search =
+            ResolverConfig::from_name_servers(vec![NameServerConfig::udp(fake_ip)]);
+        with_search.add_search(
+            "corp.internal."
+                .parse::<hickory_proto::rr::Name>()
+                .unwrap(),
+        );
         let filtered_with_search = exclude_magic_dns_fake_ip_from_config(with_search);
         assert_eq!(
             filtered_with_search.search().len(),

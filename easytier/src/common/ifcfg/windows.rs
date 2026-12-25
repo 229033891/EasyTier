@@ -601,7 +601,9 @@ impl WindowsIfConfiger {
                 if prefix.is_ipv4() != (family == AF_INET) {
                     continue;
                 }
-                if let Some(t) = target && !ip_in_prefix(t, prefix, prefix_len) {
+                if let Some(t) = target
+                    && !ip_in_prefix(t, prefix, prefix_len)
+                {
                     continue;
                 }
                 route_rows.push(CandidateRouteRow {

@@ -134,6 +134,20 @@ Agent / 人工均适用：**未完成 §1 不要提交**。
 
 ## 5. 失败记录（新 → 旧）
 
+### 2026-12-25 — ET Test：MagicDNS P0 后 fmt + clippy（matches! / unused import）
+
+| 项 | 内容 |
+|----|------|
+| 仓库/分支 | `229033891/EasyTier` `dev` |
+| Run | https://github.com/229033891/EasyTier/actions/runs/51717291795 |
+| 失败 job | Check fmt & lockfile / Check clippy |
+| 根因一类 | fmt / clippy |
+| 状态 | 已修复 |
+
+**摘要**：P0 DNS 改动后 `dns.rs`/`windows.rs` 长行未过 `cargo fmt --check`；clippy `-D warnings` 拦下 `match_like_matches_macro`（`physical_dns_io_should_pin`）与顶层未使用的 `ServerOrderingStrategy` import（测例子模块已自带）。
+
+**防再犯**：改 `.rs` 后仍先 `cargo fmt --all -- --check`；clippy 偏好 `matches!`；仅测试用的 import 放进 `mod tests`，勿留在文件顶层。
+
 ### 2026-12-18 — prepare-pnpm 顺序 / Windows 缺 unzip：打包 Prepare 全挂
 
 | 项 | 内容 |
