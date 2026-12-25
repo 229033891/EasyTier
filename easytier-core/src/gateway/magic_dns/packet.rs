@@ -117,6 +117,8 @@ struct MagicDnsDataplaneMetrics {
     resolve_ok: AtomicU64,
     resolve_timeout: AtomicU64,
     resolve_none: AtomicU64,
+    /// SERVFAIL built and applied/injected after None / timeout / queue pressure.
+    servfail_reply: AtomicU64,
     inject_ok: AtomicU64,
     inject_fail: AtomicU64,
 }
@@ -130,6 +132,7 @@ impl MagicDnsDataplaneMetrics {
             resolve_ok: self.resolve_ok.load(Ordering::Relaxed),
             resolve_timeout: self.resolve_timeout.load(Ordering::Relaxed),
             resolve_none: self.resolve_none.load(Ordering::Relaxed),
+            servfail_reply: self.servfail_reply.load(Ordering::Relaxed),
             inject_ok: self.inject_ok.load(Ordering::Relaxed),
             inject_fail: self.inject_fail.load(Ordering::Relaxed),
         }
@@ -144,6 +147,7 @@ struct MagicDnsDataplaneMetricSnapshot {
     resolve_ok: u64,
     resolve_timeout: u64,
     resolve_none: u64,
+    servfail_reply: u64,
     inject_ok: u64,
     inject_fail: u64,
 }
@@ -270,15 +274,24 @@ async fn handle_absorbed_query(
         }
         Ok(None) => {
             metrics.resolve_none.fetch_add(1, Ordering::Relaxed);
-            return;
+            let Some(servfail) = build_dns_servfail_response(&job.query.payload) else {
+                tracing::warn!("magic dns resolve returned none; cannot build SERVFAIL");
+                return;
+            };
+            metrics.servfail_reply.fetch_add(1, Ordering::Relaxed);
+            servfail
         }
         Err(_) => {
             metrics.resolve_timeout.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
                 timeout = ?RESOLVE_TIMEOUT,
-                "magic dns resolve timed out off data plane; dropping query"
+                "magic dns resolve timed out off data plane; replying SERVFAIL"
             );
-            return;
+            let Some(servfail) = build_dns_servfail_response(&job.query.payload) else {
+                return;
+            };
+            metrics.servfail_reply.fetch_add(1, Ordering::Relaxed);
+            servfail
         }
     };
 
@@ -390,18 +403,37 @@ impl NicPacketFilter for MagicDnsPacketFilter {
                         self.metrics.absorb.fetch_add(1, Ordering::Relaxed);
                         NicFilterOutcome::Absorb
                     }
-                    Err(mpsc::error::TrySendError::Full(_)) => {
+                    Err(mpsc::error::TrySendError::Full(absorbed)) => {
                         self.metrics.queue_overflow.fetch_add(1, Ordering::Relaxed);
                         tracing::warn!(
                             cap = ABSORB_QUEUE_CAP,
-                            "magic dns absorb queue full; dropping query"
+                            "magic dns absorb queue full; replying SERVFAIL"
                         );
-                        // Still Absorb so the raw query is not forwarded as data.
-                        NicFilterOutcome::Absorb
+                        rewrite_udp_servfail(
+                            packet,
+                            absorbed.source_ip,
+                            absorbed.destination_ip,
+                            absorbed.source_port,
+                            absorbed.destination_port,
+                            absorbed.ip_header_length,
+                            &absorbed.query.payload,
+                            self.my_peer_id,
+                            &self.metrics,
+                        )
                     }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        tracing::warn!("magic dns absorb queue closed; dropping query");
-                        NicFilterOutcome::Absorb
+                    Err(mpsc::error::TrySendError::Closed(absorbed)) => {
+                        tracing::warn!("magic dns absorb queue closed; replying SERVFAIL");
+                        rewrite_udp_servfail(
+                            packet,
+                            absorbed.source_ip,
+                            absorbed.destination_ip,
+                            absorbed.source_port,
+                            absorbed.destination_port,
+                            absorbed.ip_header_length,
+                            &absorbed.query.payload,
+                            self.my_peer_id,
+                            &self.metrics,
+                        )
                     }
                 }
             }
@@ -426,6 +458,7 @@ async fn inline_resolve_udp(
     query: MagicDnsQuery,
     metrics: &MagicDnsDataplaneMetrics,
 ) -> NicFilterOutcome {
+    let query_payload = query.payload.clone();
     let response = match tokio::time::timeout(RESOLVE_TIMEOUT, resolver.resolve(query)).await {
         Ok(Some(response)) => {
             metrics.resolve_ok.fetch_add(1, Ordering::Relaxed);
@@ -433,15 +466,36 @@ async fn inline_resolve_udp(
         }
         Ok(None) => {
             metrics.resolve_none.fetch_add(1, Ordering::Relaxed);
-            return NicFilterOutcome::Pass;
+            // Never Pass a fake_ip UDP/53 query into the overlay — local-only.
+            return rewrite_udp_servfail(
+                packet,
+                source_ip,
+                destination_ip,
+                source_port,
+                destination_port,
+                ip_header_length,
+                &query_payload,
+                my_peer_id,
+                metrics,
+            );
         }
         Err(_) => {
             metrics.resolve_timeout.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
                 timeout = ?RESOLVE_TIMEOUT,
-                "magic dns resolve timed out on the data plane; dropping query"
+                "magic dns resolve timed out on the data plane; replying SERVFAIL"
             );
-            return NicFilterOutcome::Pass;
+            return rewrite_udp_servfail(
+                packet,
+                source_ip,
+                destination_ip,
+                source_port,
+                destination_port,
+                ip_header_length,
+                &query_payload,
+                my_peer_id,
+                metrics,
+            );
         }
     };
     if !apply_udp_response(
@@ -459,6 +513,99 @@ async fn inline_resolve_udp(
         return NicFilterOutcome::Pass;
     }
     NicFilterOutcome::Rewrite
+}
+
+/// Build SERVFAIL and rewrite the in-place NIC packet (or Absorb if we cannot).
+#[allow(clippy::too_many_arguments)]
+fn rewrite_udp_servfail(
+    packet: &mut ZCPacket,
+    source_ip: Ipv4Addr,
+    destination_ip: Ipv4Addr,
+    source_port: u16,
+    destination_port: u16,
+    ip_header_length: usize,
+    query_payload: &[u8],
+    my_peer_id: PeerId,
+    metrics: &MagicDnsDataplaneMetrics,
+) -> NicFilterOutcome {
+    let Some(servfail) = build_dns_servfail_response(query_payload) else {
+        // Last resort: absorb so the raw query is never forwarded as overlay data.
+        return NicFilterOutcome::Absorb;
+    };
+    if !apply_udp_response(
+        packet,
+        source_ip,
+        destination_ip,
+        source_port,
+        destination_port,
+        ip_header_length,
+        &servfail,
+    ) {
+        return NicFilterOutcome::Absorb;
+    }
+    if !finalize_reply_headers(packet, source_ip, destination_ip, my_peer_id) {
+        return NicFilterOutcome::Absorb;
+    }
+    metrics.servfail_reply.fetch_add(1, Ordering::Relaxed);
+    NicFilterOutcome::Rewrite
+}
+
+/// Build a minimal DNS SERVFAIL response that echoes the query ID + questions.
+///
+/// Used when MagicDNS times out, returns `None`, or cannot accept more absorb
+/// work — clients must get an explicit RCODE instead of a silent UDP blackhole.
+fn build_dns_servfail_response(query: &[u8]) -> Option<Vec<u8>> {
+    if query.len() < 12 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([query[4], query[5]]);
+    if qdcount == 0 {
+        return None;
+    }
+    let mut offset = 12usize;
+    for _ in 0..qdcount {
+        offset = skip_dns_name(query, offset)?;
+        // QTYPE + QCLASS
+        offset = offset.checked_add(4)?;
+        if offset > query.len() {
+            return None;
+        }
+    }
+    let mut response = query[..offset].to_vec();
+    // Keep Opcode + RD from the query; set QR=1; clear AA/TC.
+    response[2] = (query[2] & 0x79) | 0x80;
+    // RA=1, RCODE=SERVFAIL (2).
+    response[3] = 0x82;
+    // No answers / authority / additional (drop any OPT/EDNS from the query).
+    response[6] = 0;
+    response[7] = 0;
+    response[8] = 0;
+    response[9] = 0;
+    response[10] = 0;
+    response[11] = 0;
+    Some(response)
+}
+
+/// Advance past one DNS name (labels or a compression pointer).
+fn skip_dns_name(message: &[u8], mut offset: usize) -> Option<usize> {
+    loop {
+        if offset >= message.len() {
+            return None;
+        }
+        let len = message[offset];
+        if len == 0 {
+            return offset.checked_add(1);
+        }
+        if len & 0xC0 == 0xC0 {
+            // Compression pointer — two bytes total.
+            return offset.checked_add(2);
+        }
+        if len & 0xC0 != 0 {
+            // Reserved label types.
+            return None;
+        }
+        offset = offset.checked_add(1 + usize::from(len))?;
+    }
 }
 
 enum MagicDnsClassify {
@@ -602,8 +749,13 @@ where
             ip_header_length,
             query,
         } => {
-            let Some(response) = resolve(query).await else {
-                return false;
+            let query_payload = query.payload.clone();
+            let response = match resolve(query).await {
+                Some(response) => response,
+                None => match build_dns_servfail_response(&query_payload) {
+                    Some(servfail) => servfail,
+                    None => return false,
+                },
             };
             if !apply_udp_response(
                 packet,
@@ -987,5 +1139,108 @@ mod tests {
         assert_eq!(snap.inject_ok, 0);
         assert_eq!(snap.inject_fail, 0);
         release.notify_one();
+    }
+
+    fn sample_dns_query(id: u16, name: &str) -> Vec<u8> {
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&id.to_be_bytes());
+        msg.extend_from_slice(&[0x01, 0x00]); // RD=1
+        msg.extend_from_slice(&[0x00, 0x01]); // QDCOUNT=1
+        msg.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        for label in name.trim_end_matches('.').split('.') {
+            msg.push(label.len() as u8);
+            msg.extend_from_slice(label.as_bytes());
+        }
+        msg.push(0);
+        msg.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // A IN
+        msg
+    }
+
+    #[test]
+    fn build_servfail_preserves_id_question_and_sets_rcode() {
+        let query = sample_dns_query(0x1234, "et.scmec.vip");
+        let response = build_dns_servfail_response(&query).expect("servfail");
+        assert_eq!(&response[0..2], &query[0..2], "transaction id");
+        assert_eq!(response[2] & 0x80, 0x80, "QR must be set");
+        assert_eq!(response[2] & 0x01, 0x01, "RD preserved");
+        assert_eq!(response[3] & 0x0f, 0x02, "RCODE=SERVFAIL");
+        assert_eq!(response[3] & 0x80, 0x80, "RA set");
+        assert_eq!(&response[4..6], &[0x00, 0x01], "QDCOUNT");
+        assert_eq!(&response[6..12], &[0, 0, 0, 0, 0, 0]);
+        assert_eq!(&response[12..], &query[12..], "question section echoed");
+    }
+
+    #[test]
+    fn build_servfail_rejects_truncated_and_empty_question() {
+        assert!(build_dns_servfail_response(&[0u8; 11]).is_none());
+        let mut no_question = sample_dns_query(1, "a.example");
+        no_question[4] = 0;
+        no_question[5] = 0;
+        assert!(build_dns_servfail_response(&no_question[..12]).is_none());
+    }
+
+    #[tokio::test]
+    async fn packet_engine_replies_servfail_when_resolver_returns_none() {
+        let query = sample_dns_query(0xab12, "www.example.com");
+        let mut packet = udp_query(&query, 53);
+        let handled = process_magic_dns_packet(
+            &mut packet,
+            "10.255.255.254".parse().unwrap(),
+            3,
+            |_| async { None },
+        )
+        .await;
+        assert!(handled);
+        let ip = Ipv4Packet::new_checked(packet.payload()).unwrap();
+        assert_eq!(ip.src_addr(), "10.255.255.254".parse::<Ipv4Addr>().unwrap());
+        let udp = UdpPacket::new_checked(ip.payload()).unwrap();
+        assert_eq!(udp.src_port(), 53);
+        assert_eq!(udp.dst_port(), 53000);
+        let dns = udp.payload();
+        assert_eq!(&dns[0..2], &query[0..2]);
+        assert_eq!(dns[3] & 0x0f, 0x02, "SERVFAIL");
+        assert_eq!(packet.get_dst_peer_id(), Some(3));
+    }
+
+    #[tokio::test]
+    async fn nic_filter_queue_full_rewrites_servfail_instead_of_silent_drop() {
+        let (queue_tx, _queue_rx) = mpsc::channel(1);
+        // Saturate the single slot so the next try_send is Full.
+        queue_tx
+            .try_send(AbsorbedDnsQuery {
+                packet: udp_query(b"filler", 53),
+                query: MagicDnsQuery {
+                    source: "10.0.0.2:53000".parse().unwrap(),
+                    payload: b"filler".to_vec(),
+                },
+                source_ip: "10.0.0.2".parse().unwrap(),
+                destination_ip: "10.255.255.254".parse().unwrap(),
+                source_port: 53000,
+                destination_port: 53,
+                ip_header_length: 20,
+            })
+            .unwrap();
+
+        let metrics = Arc::new(MagicDnsDataplaneMetrics::default());
+        let filter = MagicDnsPacketFilter {
+            fake_ip: "10.255.255.254".parse().unwrap(),
+            my_peer_id: 11,
+            resolver: Arc::new(ImmediateResolver),
+            queue_tx,
+            metrics: metrics.clone(),
+        };
+
+        let query = sample_dns_query(0x55aa, "queue.full.test");
+        let mut packet = udp_query(&query, 53);
+        let outcome = filter.try_process_packet_from_nic(&mut packet).await;
+        assert_eq!(outcome, NicFilterOutcome::Rewrite);
+        let snap = metrics.snapshot();
+        assert_eq!(snap.queue_overflow, 1);
+        assert_eq!(snap.servfail_reply, 1);
+
+        let ip = Ipv4Packet::new_checked(packet.payload()).unwrap();
+        let udp = UdpPacket::new_checked(ip.payload()).unwrap();
+        assert_eq!(udp.payload()[3] & 0x0f, 0x02);
+        assert_eq!(packet.get_dst_peer_id(), Some(11));
     }
 }
