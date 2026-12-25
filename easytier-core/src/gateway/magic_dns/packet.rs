@@ -90,8 +90,9 @@ impl Drop for MagicDnsResolverRegistration {
 ///
 /// Async mode absorbs the UDP query off the NIC pipeline first, so this budget
 /// no longer stalls overlay traffic sharing the same worker — it only bounds
-/// how long a single query waits before the client must retry.
-const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// how long a single query waits before we reply SERVFAIL. Keep in sync with
+/// `MAGIC_DNS_RESOLVE_TIMEOUT` in `easytier` (inner resolve already self-bounds).
+const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Pending UDP/53 queries waiting for off-pipeline resolve + inject.
 const ABSORB_QUEUE_CAP: usize = 256;

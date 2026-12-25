@@ -67,10 +67,10 @@ use tokio_util::task::AbortOnDropHandle;
 /// carries overlay traffic. An unbounded upstream stall would therefore show
 /// up as overlay latency, not just as a slow DNS answer.
 ///
-/// The value leaves room for the upstream's own budget (2s per attempt, 2
-/// attempts) while keeping the worst case well below the point where a
-/// user-visible packet delay becomes noticeable.
-const MAGIC_DNS_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Sized above one hickory pool trip ([`crate::common::dns::HICKORY_REQUEST_TIMEOUT`],
+/// attempts disabled) with margin for Catalog work + SERVFAIL encode — not a
+/// multiple of the old misunderstood "2s × 2 attempts" model.
+const MAGIC_DNS_RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) struct MagicDnsServerInstanceData {
     dns_server: Server,

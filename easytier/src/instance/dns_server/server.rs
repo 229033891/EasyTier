@@ -125,26 +125,28 @@ pub fn parse_upstream_nameserver(raw: &str) -> Result<Vec<NameServerConfig>> {
         Some(Protocol::Udp) => vec![ProtocolConfig::Udp],
         Some(Protocol::Tcp) => vec![ProtocolConfig::Tcp],
         Some(_) => vec![ProtocolConfig::Udp],
+        // Bare IP: one NameServerConfig with UDP+TCP connections so TCP is not
+        // a separate pool entry that a 800ms pool deadline never reaches.
         None => vec![ProtocolConfig::Udp, ProtocolConfig::Tcp],
     };
 
-    Ok(protocols
+    let connections = protocols
         .into_iter()
         .map(|protocol| {
             let mut conn = ConnectionConfig::new(protocol);
             conn.port = port;
-            // NXDOMAIN from an authoritative upstream must stick (dns-policy §6).
-            NameServerConfig::new(ip, true, vec![conn])
+            conn
         })
-        .collect())
+        .collect();
+    // NXDOMAIN from an authoritative upstream must stick (dns-policy §6).
+    Ok(vec![NameServerConfig::new(ip, true, connections)])
 }
 
 fn ordered_failover_opts() -> ResolverOpts {
     let mut opts = ResolverOpts::default();
-    opts.server_ordering_strategy = ServerOrderingStrategy::UserProvidedOrder;
-    opts.num_concurrent_reqs = 1;
-    opts.timeout = Duration::from_secs(2);
-    opts.attempts = 2;
+    // Same budget as underlay / STUN (`apply_bounded_resolver_budget`): short
+    // pool deadline, no RetryDnsHandle restarts, concurrent probe of next NS.
+    crate::common::dns::apply_bounded_resolver_budget(&mut opts);
     opts
 }
 
@@ -827,11 +829,12 @@ mod tests {
     #[test]
     fn parse_upstream_accepts_ip_port_and_url_forms() -> Result<()> {
         let plain = parse_upstream_nameserver("1.1.1.1")?;
-        assert_eq!(plain.len(), 2);
+        assert_eq!(plain.len(), 1, "bare IP must be one NameServerConfig");
         assert_eq!(plain[0].ip, "1.1.1.1".parse::<std::net::IpAddr>()?);
+        assert_eq!(plain[0].connections.len(), 2);
         assert_eq!(plain[0].connections[0].port, 53);
         assert_eq!(plain[0].connections[0].protocol, ProtocolConfig::Udp);
-        assert_eq!(plain[1].connections[0].protocol, ProtocolConfig::Tcp);
+        assert_eq!(plain[0].connections[1].protocol, ProtocolConfig::Tcp);
 
         let with_port = parse_upstream_nameserver("8.8.8.8:5353")?;
         assert_eq!(with_port[0].ip, "8.8.8.8".parse::<std::net::IpAddr>()?);
@@ -839,10 +842,12 @@ mod tests {
 
         let udp_only = parse_upstream_nameserver("udp://9.9.9.9:53")?;
         assert_eq!(udp_only.len(), 1);
+        assert_eq!(udp_only[0].connections.len(), 1);
         assert_eq!(udp_only[0].connections[0].protocol, ProtocolConfig::Udp);
 
         let tcp_only = parse_upstream_nameserver("tcp://9.9.9.9")?;
         assert_eq!(tcp_only.len(), 1);
+        assert_eq!(tcp_only[0].connections.len(), 1);
         assert_eq!(tcp_only[0].connections[0].protocol, ProtocolConfig::Tcp);
         assert_eq!(tcp_only[0].connections[0].port, 53);
 
@@ -850,7 +855,8 @@ mod tests {
 
         // Bare IPv6 must not be split on the last `:`.
         let v6 = parse_upstream_nameserver("fd00::1")?;
-        assert_eq!(v6.len(), 2);
+        assert_eq!(v6.len(), 1);
+        assert_eq!(v6[0].connections.len(), 2);
         assert_eq!(v6[0].ip, "fd00::1".parse::<std::net::IpAddr>()?);
         assert_eq!(v6[0].connections[0].port, 53);
         let v6_bracket = parse_upstream_nameserver("[fd00::1]:5353")?;
@@ -872,9 +878,13 @@ mod tests {
             opts.server_ordering_strategy,
             ServerOrderingStrategy::UserProvidedOrder
         );
-        assert_eq!(opts.num_concurrent_reqs, 1);
-        assert_eq!(opts.timeout, Duration::from_secs(2));
-        assert_eq!(opts.attempts, 2);
+        assert_eq!(
+            opts.num_concurrent_reqs,
+            crate::common::dns::HICKORY_CONCURRENT_REQS
+        );
+        assert_eq!(opts.timeout, crate::common::dns::HICKORY_REQUEST_TIMEOUT);
+        assert_eq!(opts.attempts, crate::common::dns::HICKORY_RETRY_ATTEMPTS);
+        assert!(opts.try_tcp_on_error);
         let expected_ip: std::net::IpAddr = "1.1.1.1".parse()?;
         assert!(forward.name_servers.iter().any(|ns| ns.ip == expected_ip));
         Ok(())
@@ -1057,9 +1067,13 @@ mod tests {
             opts.server_ordering_strategy,
             ServerOrderingStrategy::UserProvidedOrder
         );
-        assert_eq!(opts.num_concurrent_reqs, 1);
-        assert_eq!(opts.timeout, Duration::from_secs(2));
-        assert_eq!(opts.attempts, 2);
+        assert_eq!(
+            opts.num_concurrent_reqs,
+            crate::common::dns::HICKORY_CONCURRENT_REQS
+        );
+        assert_eq!(opts.timeout, crate::common::dns::HICKORY_REQUEST_TIMEOUT);
+        assert_eq!(opts.attempts, crate::common::dns::HICKORY_RETRY_ATTEMPTS);
+        assert!(opts.try_tcp_on_error);
         Ok(())
     }
 }

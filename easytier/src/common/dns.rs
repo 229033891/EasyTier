@@ -167,13 +167,31 @@ fn reset_physical_dns_io_gate() {
 #[cfg(all(feature = "dns-resolver", test))]
 static PHYSICAL_DNS_IO_GATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Outer wall-clock budget for a single hickory lookup on the STUN / host path.
+/// Single `NameServerPool` trip deadline (`ResolverOpts::timeout`).
 ///
-/// Inner ResolverOpts use a 2s timeout × 2 attempts with serial failover; 5s
-/// leaves room for one slow upstream without approaching the multi-tens-of-seconds
-/// worst case of unbounded system defaults.
+/// Hickory treats this as the **whole-pool** deadline for one attempt, not a
+/// per-server budget. Keep it short so a silent UDP blackhole cannot starve
+/// later upstreams / the outer wall-clock timeout.
 #[cfg(feature = "dns-resolver")]
-const HICKORY_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const HICKORY_REQUEST_TIMEOUT: Duration = Duration::from_millis(800);
+
+/// Extra full-pool retries via `RetryDnsHandle` (`ResolverOpts::attempts`).
+///
+/// `0` = one pool trip only. Non-zero values restart from server index 0 and
+/// multiply blackhole cost under `UserProvidedOrder`.
+#[cfg(feature = "dns-resolver")]
+pub(crate) const HICKORY_RETRY_ATTEMPTS: usize = 0;
+
+/// How many nameservers to query in parallel within one pool trip.
+#[cfg(feature = "dns-resolver")]
+pub(crate) const HICKORY_CONCURRENT_REQS: usize = 2;
+
+/// Outer wall-clock budget for a single underlay / process `lookup_ip`.
+///
+/// Sized above one [`HICKORY_REQUEST_TIMEOUT`] with margin for A+AAAA and
+/// fallback work — not a multiple of `attempts` (those are disabled).
+#[cfg(feature = "dns-resolver")]
+pub(crate) const HICKORY_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Register a TUN device so desktop DNS sockets bind to the physical default instead.
 #[cfg(feature = "dns-resolver")]
@@ -614,15 +632,18 @@ pub fn read_system_dns_conf() -> Option<(ResolverConfig, ResolverOpts)> {
     }
 }
 
-/// Cap resolver wall-clock risk shared by STUN/host DNS and MagicDNS system
-/// forward paths. Windows `read_system_conf` returns `ResolverOpts::default`
-/// (2 concurrent × 5s × 2 attempts); without this override a single lookup can
-/// approach tens of seconds.
+/// Cap resolver wall-clock risk shared by STUN/host DNS and MagicDNS forward
+/// paths. Windows `read_system_conf` returns `ResolverOpts::default`
+/// (2 concurrent × 5s × 2 attempts ≈ tens of seconds); without this override a
+/// single lookup can outrun every outer timeout and starve healthy upstreams.
 #[cfg(feature = "dns-resolver")]
-fn apply_bounded_resolver_budget(opts: &mut ResolverOpts) {
-    opts.num_concurrent_reqs = 1;
-    opts.timeout = Duration::from_secs(2);
-    opts.attempts = 2;
+pub(crate) fn apply_bounded_resolver_budget(opts: &mut ResolverOpts) {
+    opts.num_concurrent_reqs = HICKORY_CONCURRENT_REQS;
+    opts.timeout = HICKORY_REQUEST_TIMEOUT;
+    opts.attempts = HICKORY_RETRY_ATTEMPTS;
+    // Prefer TCP failover on the same server before advancing the pool when UDP
+    // errors (not silent blackholes) — pairs with UDP+TCP on one NameServerConfig.
+    opts.try_tcp_on_error = true;
     opts.server_ordering_strategy =
         hickory_resolver::config::ServerOrderingStrategy::UserProvidedOrder;
 }
@@ -1530,6 +1551,23 @@ mod tests {
         );
         assert!(fallback_config_from_env_value(Some(" , ,bogus")).is_none());
         assert!(fallback_config_from_env_value(None).is_none());
+    }
+
+    #[cfg(feature = "dns-resolver")]
+    #[test]
+    fn bounded_resolver_budget_disables_retry_tax_and_enables_tcp_failover() {
+        let mut opts = ResolverOpts::default();
+        apply_bounded_resolver_budget(&mut opts);
+        assert_eq!(opts.timeout, HICKORY_REQUEST_TIMEOUT);
+        assert_eq!(opts.attempts, HICKORY_RETRY_ATTEMPTS);
+        assert_eq!(opts.num_concurrent_reqs, HICKORY_CONCURRENT_REQS);
+        assert!(opts.try_tcp_on_error);
+        assert_eq!(
+            opts.server_ordering_strategy,
+            hickory_resolver::config::ServerOrderingStrategy::UserProvidedOrder
+        );
+        // Outer wall clock must strictly exceed one pool trip.
+        assert!(HICKORY_LOOKUP_TIMEOUT > HICKORY_REQUEST_TIMEOUT);
     }
 
     #[cfg(feature = "dns-resolver")]
