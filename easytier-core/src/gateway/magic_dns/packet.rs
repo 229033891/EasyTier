@@ -262,6 +262,9 @@ async fn handle_absorbed_query(
         return;
     }
 
+    // Clone before moving `job.query` into resolve — timeout/None paths still
+    // need the original bytes to build SERVFAIL.
+    let query_payload = job.query.payload.clone();
     let timed = tokio::select! {
         biased;
         _ = cancel.cancelled() => return,
@@ -275,7 +278,7 @@ async fn handle_absorbed_query(
         }
         Ok(None) => {
             metrics.resolve_none.fetch_add(1, Ordering::Relaxed);
-            let Some(servfail) = build_dns_servfail_response(&job.query.payload) else {
+            let Some(servfail) = build_dns_servfail_response(&query_payload) else {
                 tracing::warn!("magic dns resolve returned none; cannot build SERVFAIL");
                 return;
             };
@@ -288,7 +291,7 @@ async fn handle_absorbed_query(
                 timeout = ?RESOLVE_TIMEOUT,
                 "magic dns resolve timed out off data plane; replying SERVFAIL"
             );
-            let Some(servfail) = build_dns_servfail_response(&job.query.payload) else {
+            let Some(servfail) = build_dns_servfail_response(&query_payload) else {
                 return;
             };
             metrics.servfail_reply.fetch_add(1, Ordering::Relaxed);

@@ -1037,21 +1037,32 @@ impl RuntimeDnsResolver {
         let was_pinning = track_pin_health && physical_dns_io_should_pin();
         let resolver = Self::contextual_resolver(context);
         let lookup = resolver.lookup_ip(host.clone());
-        let result = match tokio::time::timeout(HICKORY_LOOKUP_TIMEOUT, lookup).await {
-            Ok(Ok(response)) => Ok(response.iter().collect()),
-            Ok(Err(err)) => Err(err).with_context(|| {
-                format!("contextual hickory lookup_ip failed, host: {host}")
-            }),
-            Err(_) => Err(anyhow::anyhow!(
-                "contextual hickory lookup_ip timed out after {:?}, host: {host}",
-                HICKORY_LOOKUP_TIMEOUT
-            )),
+        let (result, timed_out) = match tokio::time::timeout(HICKORY_LOOKUP_TIMEOUT, lookup).await
+        {
+            Ok(Ok(response)) => (Ok(response.iter().collect()), false),
+            Ok(Err(err)) => (
+                Err(err).with_context(|| {
+                    format!("contextual hickory lookup_ip failed, host: {host}")
+                }),
+                false,
+            ),
+            Err(_) => (
+                Err(anyhow::anyhow!(
+                    "contextual hickory lookup_ip timed out after {:?}, host: {host}",
+                    HICKORY_LOOKUP_TIMEOUT
+                )),
+                true,
+            ),
         };
         if track_pin_health {
-            match &result {
-                Ok(_) if was_pinning => note_physical_dns_io_success(),
-                Ok(_) => {}
-                Err(_) => note_physical_dns_io_failure(),
+            // Only a wall-clock timeout strongly indicates a pin blackhole.
+            // NXDOMAIN / upstream ServFail / Io errors must not open the
+            // breaker — those are DNS answers or network faults, not proof
+            // that IP_UNICAST_IF is dead.
+            if result.is_ok() && was_pinning {
+                note_physical_dns_io_success();
+            } else if timed_out && was_pinning {
+                note_physical_dns_io_failure();
             }
         }
         result
@@ -1101,7 +1112,7 @@ impl RuntimeDnsResolver {
         // risk). Otherwise keep the historical system resolver + unprotected
         // hickory fallback so split-horizon / corp DNS keep working.
         if prefer_physical_bound_dns() {
-            // Breaker open: skip the 5s pinned tax and go straight to system /
+            // Breaker open: skip the pinned lookup tax and go straight to system /
             // unpinned hickory. Real traffic after the degrade TTL re-probes pin.
             if !physical_dns_io_should_pin() {
                 tracing::debug!(
