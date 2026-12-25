@@ -10,7 +10,10 @@ use std::{
 use windows::Win32::NetworkManagement::IpHelper::INTERNAL_IF_OPER_STATUS;
 use windows::Win32::{
     Foundation::{NO_ERROR, WIN32_ERROR},
-    NetworkManagement::IpHelper::{GetIfEntry, MIB_IFROW, SetIfEntry},
+    NetworkManagement::IpHelper::{
+        GetIfEntry, GetIpInterfaceEntry, IF_OPER_STATUS_OPERATIONAL, IF_TYPE_SOFTWARE_LOOPBACK,
+        MIB_IFROW, MIB_IPINTERFACE_ROW, SetIfEntry,
+    },
     Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6, SOCKADDR_INET},
     System::Diagnostics::Debug::{
         FORMAT_MESSAGE_FROM_SYSTEM, FORMAT_MESSAGE_IGNORE_INSERTS, FormatMessageW,
@@ -507,30 +510,69 @@ impl WindowsIfConfiger {
         result.map_err(Error::AnyhowError)
     }
 
+    /// Find the best Up physical route toward `target` on an interface whose name
+    /// is not in `exclude_ifnames` (all TUN excludes at once).
+    ///
+    /// Unlike [`Self::find_physical_default`], longest-prefix match applies so a
+    /// private/split route on a physical NIC beats `/0`, while TUN `/0` or `/1`
+    /// routes are skipped entirely.
+    #[cfg(feature = "dns-resolver")]
+    pub(crate) async fn find_physical_route_for_target(
+        &self,
+        target: IpAddr,
+        exclude_ifnames: &[String],
+    ) -> Result<Option<super::PhysicalDefaultRoute>, Error> {
+        let exclude_ifnames = exclude_ifnames.to_vec();
+        // Convert to `anyhow::Error` inside the closure (see `find_physical_default`).
+        let result = tokio::task::spawn_blocking(move || {
+            let family = if target.is_ipv4() { AF_INET } else { AF_INET6 };
+            Self::find_physical_route_blocking(family, Some(target), &exclude_ifnames)
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("physical route lookup task failed: {e}"))?;
+        result.map_err(Error::AnyhowError)
+    }
+
     fn find_physical_default_blocking(
         family: ADDRESS_FAMILY,
         exclude_ifname: &str,
     ) -> Result<Option<super::PhysicalDefaultRoute>, Error> {
+        Self::find_physical_route_blocking(family, None, &[exclude_ifname.to_string()])
+    }
+
+    fn find_physical_route_blocking(
+        family: ADDRESS_FAMILY,
+        target: Option<IpAddr>,
+        exclude_ifnames: &[String],
+    ) -> Result<Option<super::PhysicalDefaultRoute>, Error> {
         use windows::Win32::NetworkManagement::IpHelper::{
-            FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_TABLE2,
+            GetIpForwardTable2, MIB_IPFORWARD_TABLE2,
         };
 
         // One adapter enumeration serves both directions of the lookup
         // (name -> index for the exclude, index -> name for the route row).
         let ifaces = InterfaceSnapshot::new();
-        let exclude_index = match ifaces.index_of(exclude_ifname) {
-            Some(index) => Some(index),
-            None => {
-                // WARN, not ERROR: the excluded adapter is normally the TUN,
-                // which is legitimately absent while it is being (re)created.
-                // Mirrors the historical `find_interface_index` diagnostic.
-                tracing::warn!(
-                    iface_name = exclude_ifname,
-                    "interface not found in the current enumeration (adapter missing or not yet visible)"
-                );
-                None
+        let mut excluded_indices = Vec::new();
+        for name in exclude_ifnames.iter().filter(|n| !n.is_empty()) {
+            match ifaces.index_of(name) {
+                Some(index) => excluded_indices.push(index),
+                None if target.is_none() && exclude_ifnames.len() == 1 => {
+                    // WARN, not ERROR: the excluded adapter is normally the TUN,
+                    // which is legitimately absent while it is being (re)created.
+                    // Mirrors the historical `find_interface_index` diagnostic.
+                    tracing::warn!(
+                        iface_name = %name,
+                        "interface not found in the current enumeration (adapter missing or not yet visible)"
+                    );
+                }
+                None => {
+                    // DNS TUN excludes are registered before the adapter may exist.
+                    tracing::debug!(iface_name = %name, "excluded DNS interface not enumerated");
+                }
             }
-        };
+        }
+
         let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
         let status = unsafe { GetIpForwardTable2(family, &mut table) };
         if status != NO_ERROR {
@@ -541,41 +583,349 @@ impl WindowsIfConfiger {
         if table.is_null() {
             return Ok(None);
         }
+        let _table_guard = MibTableGuard(table as *const _);
 
-        let mut best: Option<(u32, u32, Option<IpAddr>, String)> = None;
+        let mut route_rows = Vec::new();
         unsafe {
             let table_ref = &*table;
             let rows =
                 std::slice::from_raw_parts(table_ref.Table.as_ptr(), table_ref.NumEntries as usize);
             for row in rows {
-                if row.DestinationPrefix.PrefixLength != 0 {
+                let prefix_len = row.DestinationPrefix.PrefixLength;
+                if target.is_none() && prefix_len != 0 {
                     continue;
                 }
-                if exclude_index == Some(row.InterfaceIndex) {
+                let Some(prefix) = sockaddr_inet_to_ipaddr(&row.DestinationPrefix.Prefix) else {
+                    continue;
+                };
+                if prefix.is_ipv4() != (family == AF_INET) {
                     continue;
                 }
-                let gateway = sockaddr_inet_to_ipaddr(&row.NextHop);
-                let metric = row.Metric;
-                match &best {
-                    Some((best_metric, _, _, _)) if metric >= *best_metric => {}
-                    _ => {
-                        let ifname = ifaces
-                            .name_of(row.InterfaceIndex)
-                            .unwrap_or_else(|| format!("if{}", row.InterfaceIndex));
-                        best = Some((metric, row.InterfaceIndex, gateway, ifname));
-                    }
+                if let Some(t) = target && !ip_in_prefix(t, prefix, prefix_len) {
+                    continue;
                 }
+                route_rows.push(CandidateRouteRow {
+                    prefix,
+                    prefix_len,
+                    ifindex: row.InterfaceIndex,
+                    route_metric: row.Metric,
+                    gateway: sockaddr_inet_to_ipaddr(&row.NextHop),
+                });
             }
-            FreeMibTable(table as *const _);
         }
 
-        Ok(best.map(
-            |(_, ifindex, gateway, ifname)| super::PhysicalDefaultRoute {
-                ifindex,
-                ifname,
-                gateway,
-            },
+        // Query per-interface link state and InterfaceMetric once per candidate
+        // interface (never inside the per-row loop).
+        let mut interfaces = std::collections::HashMap::new();
+        for row in &route_rows {
+            if interfaces.contains_key(&row.ifindex) {
+                continue;
+            }
+            let name = ifaces
+                .name_of(row.ifindex)
+                .unwrap_or_else(|| format!("if{}", row.ifindex));
+            let mut if_row = MIB_IFROW {
+                dwIndex: row.ifindex,
+                ..Default::default()
+            };
+            let (is_up, is_loopback) = if unsafe { GetIfEntry(&mut if_row) } == NO_ERROR.0 {
+                (
+                    if_row.dwOperStatus == IF_OPER_STATUS_OPERATIONAL,
+                    if_row.dwType == IF_TYPE_SOFTWARE_LOOPBACK,
+                )
+            } else {
+                (false, false)
+            };
+            let mut ip_if_row = MIB_IPINTERFACE_ROW {
+                Family: family,
+                InterfaceIndex: row.ifindex,
+                ..Default::default()
+            };
+            let interface_metric = if unsafe { GetIpInterfaceEntry(&mut ip_if_row) } == NO_ERROR {
+                ip_if_row.Metric
+            } else {
+                0
+            };
+            interfaces.insert(
+                row.ifindex,
+                InterfaceRouteInfo {
+                    name,
+                    is_up,
+                    is_loopback,
+                    interface_metric,
+                },
+            );
+        }
+
+        Ok(select_physical_route(
+            target,
+            &route_rows,
+            &interfaces,
+            exclude_ifnames,
+            &excluded_indices,
         ))
+    }
+}
+
+/// Frees a Win32 MIB table on scope exit so early returns cannot leak it.
+struct MibTableGuard(*const std::ffi::c_void);
+
+impl Drop for MibTableGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows::Win32::NetworkManagement::IpHelper::FreeMibTable(self.0);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CandidateRouteRow {
+    prefix: IpAddr,
+    prefix_len: u8,
+    ifindex: u32,
+    route_metric: u32,
+    gateway: Option<IpAddr>,
+}
+
+#[derive(Clone, Debug)]
+struct InterfaceRouteInfo {
+    name: String,
+    is_up: bool,
+    is_loopback: bool,
+    interface_metric: u32,
+}
+
+fn ip_in_prefix(target: IpAddr, prefix: IpAddr, prefix_len: u8) -> bool {
+    match (target, prefix) {
+        (IpAddr::V4(t), IpAddr::V4(p)) if prefix_len <= 32 => {
+            let t = u32::from_be_bytes(t.octets());
+            let p = u32::from_be_bytes(p.octets());
+            let mask = if prefix_len == 0 {
+                0
+            } else {
+                u32::MAX << (32 - u32::from(prefix_len))
+            };
+            (t & mask) == (p & mask)
+        }
+        (IpAddr::V6(t), IpAddr::V6(p)) if prefix_len <= 128 => {
+            let t = u128::from_be_bytes(t.octets());
+            let p = u128::from_be_bytes(p.octets());
+            let mask = if prefix_len == 0 {
+                0
+            } else {
+                u128::MAX << (128 - u32::from(prefix_len))
+            };
+            (t & mask) == (p & mask)
+        }
+        _ => false,
+    }
+}
+
+/// Pure route selection shared by physical default lookup and DNS target lookup.
+///
+/// Ranking mirrors Windows best-route order on non-excluded interfaces:
+/// 1. longest matching prefix (`prefix_len`), for default lookup only `/0` qualifies;
+/// 2. lowest effective metric `RouteMetric + InterfaceMetric` (computed in `u64`);
+/// 3. lowest `RouteMetric`, then deterministic lowest `ifindex`.
+///
+/// Disconnected (`OperStatus != OPERATIONAL`) and loopback interfaces are always
+/// rejected — binding `IP_UNICAST_IF` to a down NIC silently blackholes UDP.
+fn select_physical_route(
+    target: Option<IpAddr>,
+    rows: &[CandidateRouteRow],
+    interfaces: &std::collections::HashMap<u32, InterfaceRouteInfo>,
+    excluded_ifnames: &[String],
+    excluded_indices: &[u32],
+) -> Option<super::PhysicalDefaultRoute> {
+    // `score < best_score` keeps the lexicographically smallest tuple, so:
+    // - longer prefix wins ONLY when wrapped in `Reverse` (Reverse(64) < Reverse(0));
+    // - metrics and tie-breakers stay unwrapped so lower numeric values win.
+    type RouteScore = (std::cmp::Reverse<u8>, u64, u32, u32);
+    let mut best: Option<(RouteScore, super::PhysicalDefaultRoute)> = None;
+
+    for row in rows {
+        let matched = match target {
+            Some(t) => ip_in_prefix(t, row.prefix, row.prefix_len),
+            None => row.prefix_len == 0,
+        };
+        if !matched || excluded_indices.contains(&row.ifindex) {
+            continue;
+        }
+        let Some(iface) = interfaces.get(&row.ifindex) else {
+            continue;
+        };
+        if !iface.is_up || iface.is_loopback {
+            continue;
+        }
+        if !iface.name.is_empty() && excluded_ifnames.iter().any(|name| name == &iface.name) {
+            continue;
+        }
+        let total_metric = u64::from(row.route_metric) + u64::from(iface.interface_metric);
+        let score: RouteScore = (
+            std::cmp::Reverse(row.prefix_len),
+            total_metric,
+            row.route_metric,
+            row.ifindex,
+        );
+        let replace = match &best {
+            Some((best_score, _)) => score < *best_score,
+            None => true,
+        };
+        if replace {
+            best = Some((
+                score,
+                super::PhysicalDefaultRoute {
+                    ifindex: row.ifindex,
+                    ifname: iface.name.clone(),
+                    gateway: row.gateway,
+                },
+            ));
+        }
+    }
+
+    best.map(|(_, route)| route)
+}
+
+#[cfg(test)]
+mod physical_route_tests {
+    use super::*;
+
+    fn iface(name: &str, is_up: bool, interface_metric: u32) -> InterfaceRouteInfo {
+        InterfaceRouteInfo {
+            name: name.to_string(),
+            is_up,
+            is_loopback: false,
+            interface_metric,
+        }
+    }
+
+    fn row(prefix: &str, prefix_len: u8, ifindex: u32, route_metric: u32) -> CandidateRouteRow {
+        CandidateRouteRow {
+            prefix: prefix.parse().unwrap(),
+            prefix_len,
+            ifindex,
+            route_metric,
+            gateway: None,
+        }
+    }
+
+    #[test]
+    fn disconnected_wlan_is_not_selected_over_up_ethernet() {
+        // Field reproduction: both `/0` rows have RouteMetric=0, GetIpForwardTable2
+        // lists disconnected WLAN (ifIndex 2, InterfaceMetric 25) before Ethernet.
+        let rows = vec![row("0.0.0.0", 0, 2, 0), row("0.0.0.0", 0, 8, 0)];
+        let mut interfaces = std::collections::HashMap::new();
+        interfaces.insert(2, iface("WLAN", false, 25));
+        interfaces.insert(8, iface("以太网", true, 50));
+
+        let best_default = select_physical_route(None, &rows, &interfaces, &[], &[]).unwrap();
+        assert_eq!(best_default.ifindex, 8);
+        assert_eq!(best_default.ifname, "以太网");
+
+        let best_dns = select_physical_route(
+            Some("43.154.13.211".parse().unwrap()),
+            &rows,
+            &interfaces,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(best_dns.ifindex, 8);
+    }
+
+    #[test]
+    fn excluded_tun_and_loopback_are_skipped_for_target_routes() {
+        let rows = vec![
+            row("0.0.0.0", 0, 1, 0),
+            row("10.8.0.0", 24, 47, 5),
+            row("0.0.0.0", 0, 8, 0),
+        ];
+        let mut interfaces = std::collections::HashMap::new();
+        let mut lo = iface("Loopback", true, 1);
+        lo.is_loopback = true;
+        interfaces.insert(1, lo);
+        interfaces.insert(47, iface("et", true, 5));
+        interfaces.insert(8, iface("以太网", true, 50));
+
+        let excludes = vec!["et".to_string()];
+        let indices = vec![47];
+
+        // /24 is longer than /0, but only non-excluded interfaces are eligible.
+        let best = select_physical_route(
+            Some("10.8.0.53".parse().unwrap()),
+            &rows,
+            &interfaces,
+            &excludes,
+            &indices,
+        )
+        .unwrap();
+        assert_eq!(best.ifindex, 8);
+
+        // Also excluded by name alone (index not yet enumerable).
+        let best_name_only = select_physical_route(
+            Some("10.8.0.53".parse().unwrap()),
+            &rows,
+            &interfaces,
+            &excludes,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(best_name_only.ifindex, 8);
+    }
+
+    #[test]
+    fn effective_metric_adds_interface_metric_without_overflow() {
+        let rows = vec![row("0.0.0.0", 0, 10, 10), row("0.0.0.0", 0, 11, 50)];
+        let mut interfaces = std::collections::HashMap::new();
+        interfaces.insert(10, iface("nic-a", true, 100));
+        interfaces.insert(11, iface("nic-b", true, 40));
+
+        // RouteMetric alone would pick ifIndex 10 (10 < 50), but effective cost
+        // is 110 vs 90, so ifIndex 11 must win.
+        let best = select_physical_route(None, &rows, &interfaces, &[], &[]).unwrap();
+        assert_eq!(best.ifindex, 11);
+
+        let huge_rows = vec![row("0.0.0.0", 0, 12, u32::MAX)];
+        interfaces.insert(12, iface("nic-c", true, u32::MAX));
+        assert_eq!(
+            select_physical_route(None, &huge_rows, &interfaces, &[], &[])
+                .unwrap()
+                .ifindex,
+            12
+        );
+    }
+
+    #[test]
+    fn route_score_tuple_order_matches_min_selection() {
+        use std::cmp::Reverse;
+        // Must select prefix 64 over prefix 0 under `<` comparison.
+        assert!((Reverse(64u8), 100u64) < (Reverse(0u8), 10u64));
+        // Must select effective metric 90 over 110 under `<` comparison.
+        assert!((Reverse(0u8), 90u64) < (Reverse(0u8), 110u64));
+    }
+
+    #[test]
+    fn ipv6_longest_prefix_and_family_separation() {
+        let rows = vec![row("::", 0, 20, 0), row("2001:db8:53::", 64, 21, 0)];
+        let mut interfaces = std::collections::HashMap::new();
+        interfaces.insert(20, iface("eth6", true, 10));
+        interfaces.insert(21, iface("eth6-sub", true, 10));
+
+        let best = select_physical_route(
+            Some("2001:db8:53::10".parse().unwrap()),
+            &rows,
+            &interfaces,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(best.ifindex, 21);
+
+        let v4_only = [row("0.0.0.0", 0, 20, 0)];
+        let target_v6 = "2001:db8::1".parse().unwrap();
+        assert!(select_physical_route(Some(target_v6), &v4_only, &interfaces, &[], &[]).is_none());
     }
 }
 

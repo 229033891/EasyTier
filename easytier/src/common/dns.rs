@@ -1,7 +1,7 @@
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs as _};
 #[cfg(feature = "dns-resolver")]
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     io,
     pin::Pin,
@@ -53,7 +53,8 @@ use easytier_core::socket::{NetNamespace, tcp::TcpBindOptions, udp::UdpBindOptio
 static DNS_TUN_EXCLUDES: RwLock<BTreeSet<String>> = RwLock::new(BTreeSet::new());
 
 #[cfg(feature = "dns-resolver")]
-static PHYSICAL_DNS_IF_CACHE: RwLock<Option<(Instant, bool, String)>> = RwLock::new(None);
+static PHYSICAL_DNS_IF_CACHE: RwLock<BTreeMap<IpAddr, (Instant, String)>> =
+    RwLock::new(BTreeMap::new());
 
 /// Single-flight flag for background physical-ifname refresh (stale-while-revalidate).
 #[cfg(feature = "dns-resolver")]
@@ -107,7 +108,7 @@ fn invalidate_physical_dns_if_cache() {
     PHYSICAL_DNS_IF_CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
     *PHYSICAL_DNS_IF_CACHE
         .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = BTreeMap::new();
 }
 
 #[cfg(feature = "dns-resolver")]
@@ -118,7 +119,8 @@ fn dns_tun_excludes() -> BTreeSet<String> {
         .clone()
 }
 
-/// Resolve the physical default ifname for underlay-bound DNS sockets.
+/// Resolve the physical egress ifname for underlay-bound DNS sockets toward
+/// `server_addr` (keyed by destination IP so per-destination routes differ).
 ///
 /// Fresh cache hits return immediately. Expired entries are served as stale
 /// while a single background refresh runs (stale-while-revalidate), so DNS
@@ -126,15 +128,13 @@ fn dns_tun_excludes() -> BTreeSet<String> {
 /// Cold start (no cache) still awaits the lookup.
 #[cfg(feature = "dns-resolver")]
 async fn physical_dns_bind_device(server_addr: SocketAddr) -> Option<String> {
+    let target_ip = server_addr.ip();
     let want_v4 = server_addr.is_ipv4();
     let stale = {
         let cache = PHYSICAL_DNS_IF_CACHE
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache
-            .as_ref()
-            .filter(|(_, cached_v4, _)| *cached_v4 == want_v4)
-            .map(|(at, _, name)| (*at, name.clone()))
+        cache.get(&target_ip).map(|(at, name)| (*at, name.clone()))
     };
 
     if let Some((at, name)) = stale.as_ref() {
@@ -142,51 +142,48 @@ async fn physical_dns_bind_device(server_addr: SocketAddr) -> Option<String> {
             return Some(name.clone());
         }
         // TTL expired: return stale immediately and refresh in the background.
-        spawn_physical_dns_if_refresh(want_v4);
+        spawn_physical_dns_if_refresh(target_ip, want_v4);
         return Some(name.clone());
     }
 
     let epoch = PHYSICAL_DNS_IF_CACHE_EPOCH.load(Ordering::Acquire);
-    let found = lookup_physical_dns_ifname(want_v4).await;
+    let found = lookup_physical_dns_ifname_for_target(target_ip, want_v4).await;
     match found {
         Some(name) => {
             // Only cache if excludes did not change while we looked up.
             if PHYSICAL_DNS_IF_CACHE_EPOCH.load(Ordering::Acquire) == epoch {
-                store_physical_dns_if_cache(want_v4, name.clone());
+                store_physical_dns_if_cache(target_ip, name.clone());
             }
             Some(name)
         }
         None => {
-            // The lookup failed. Falling back to the **stale** entry keeps the
-            // DNS socket bound to the physical NIC: returning `None` here
-            // makes the query fall back to the process default, which the TUN
-            // `/0` may swallow (see `prefer_physical_bound_dns`). A stale
-            // interface name is far better than a query that loops into the
-            // tunnel; the next call refreshes it.
-            let stale = {
-                let cache = PHYSICAL_DNS_IF_CACHE
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                cache
-                    .as_ref()
-                    .filter(|(_, cached_v4, _)| *cached_v4 == want_v4)
-                    .map(|(_, _, name)| name.clone())
-            };
-            if stale.is_some() {
+            // Stale is from the current epoch only (`invalidate_physical_dns_if_cache`
+            // clears the map when excludes change). Falling back to a stale physical
+            // interface keeps queries off a TUN `/0` that may swallow them.
+            let fallback = stale.map(|(_, name)| name);
+            if fallback.is_some() {
                 tracing::debug!(
-                    "physical default route lookup failed; keeping the stale physical interface"
+                    %target_ip,
+                    "physical route lookup failed; keeping the stale physical interface"
                 );
             }
-            stale
+            fallback
         }
     }
 }
 
 #[cfg(feature = "dns-resolver")]
-fn store_physical_dns_if_cache(want_v4: bool, name: String) {
-    *PHYSICAL_DNS_IF_CACHE
+fn store_physical_dns_if_cache(target_ip: IpAddr, name: String) {
+    let mut cache = PHYSICAL_DNS_IF_CACHE
         .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), want_v4, name));
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() >= 256 && !cache.contains_key(&target_ip) {
+        cache.retain(|_, (at, _)| at.elapsed() < PHYSICAL_DNS_IF_CACHE_TTL);
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+    }
+    cache.insert(target_ip, (Instant::now(), name));
 }
 
 /// Clears [`PHYSICAL_DNS_IF_REFRESHING`] when the background refresh task ends
@@ -202,8 +199,15 @@ impl Drop for PhysicalDnsIfRefreshGuard {
 }
 
 /// Kick a single-flight background refresh of the physical DNS bind ifname.
+///
+/// Intentionally **global** single-flight (one route lookup at a time, even though
+/// the cache is keyed per target IP): when several upstream targets expire in the
+/// same window, one background task refreshes one target and callers for the other
+/// targets keep serving their stale entries this round, then trigger their own
+/// refresh on a subsequent lookup once `PHYSICAL_DNS_IF_REFRESHING` clears. This
+/// trades slightly delayed refresh of secondary targets for bounded Win32 load.
 #[cfg(feature = "dns-resolver")]
-fn spawn_physical_dns_if_refresh(want_v4: bool) {
+fn spawn_physical_dns_if_refresh(target_ip: IpAddr, want_v4: bool) {
     if PHYSICAL_DNS_IF_REFRESHING
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -213,23 +217,72 @@ fn spawn_physical_dns_if_refresh(want_v4: bool) {
     let epoch = PHYSICAL_DNS_IF_CACHE_EPOCH.load(Ordering::Acquire);
     tokio::spawn(async move {
         let _guard = PhysicalDnsIfRefreshGuard;
-        let found = lookup_physical_dns_ifname(want_v4).await;
+        let found = lookup_physical_dns_ifname_for_target(target_ip, want_v4).await;
         if PHYSICAL_DNS_IF_CACHE_EPOCH.load(Ordering::Acquire) != epoch {
             tracing::debug!(
-                want_v4,
-                "background physical default route refresh discarded; cache was invalidated"
+                %target_ip,
+                "background physical DNS route refresh discarded; cache was invalidated"
             );
             return;
         }
         if let Some(name) = found {
-            store_physical_dns_if_cache(want_v4, name);
+            store_physical_dns_if_cache(target_ip, name);
         } else {
             tracing::debug!(
+                %target_ip,
                 want_v4,
-                "background physical default route refresh found nothing; keeping stale cache"
+                "background physical DNS route refresh found nothing; keeping stale cache"
             );
         }
     });
+}
+
+/// Pick a physical egress ifname toward a specific DNS server IP.
+///
+/// Windows resolves routes toward `target_ip` (excluding **all** TUN interfaces
+/// in one pass) so multi-homed hosts pick the NIC that actually reaches the
+/// resolver. Other platforms, or Windows lookup misses, fall back to the
+/// physical default-route selection.
+#[cfg(feature = "dns-resolver")]
+async fn lookup_physical_dns_ifname_for_target(target: IpAddr, want_v4: bool) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let excludes = dns_tun_excludes();
+        let exclude_list: Vec<String> = excludes.iter().cloned().collect();
+        let ifcfg = IfConfiger {};
+        match ifcfg
+            .find_physical_route_for_target(target, &exclude_list)
+            .await
+        {
+            Ok(Some(route)) if !excludes.contains(&route.ifname) => {
+                tracing::debug!(
+                    %target,
+                    ifname = %route.ifname,
+                    ifindex = route.ifindex,
+                    "selected physical DNS egress interface for target"
+                );
+                return Some(route.ifname);
+            }
+            Ok(Some(route)) => {
+                tracing::debug!(
+                    %target,
+                    ifname = %route.ifname,
+                    "target route returned an excluded interface; using default route fallback"
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    %target,
+                    %err,
+                    "target physical DNS route lookup failed; using default route fallback"
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = target;
+    lookup_physical_dns_ifname(want_v4).await
 }
 
 /// Pick a physical default ifname that is not in the TUN exclude set.
@@ -502,8 +555,34 @@ fn resolver_config() -> (ResolverConfig, ResolverOpts) {
     };
     apply_bounded_resolver_budget(&mut options);
     options.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
+    // MagicDNS sets the TUN DNS to fake_ip (10.255.255.254). The process-wide
+    // fallback hickory resolver must never send upstream queries back to that
+    // local MagicDNS address (mirrors `build_system_forward_config` exclusion).
+    #[cfg(feature = "magic-dns")]
+    let system = system.map(exclude_magic_dns_fake_ip_from_config);
     let config = merge_system_and_fallback(system, get_default_resolver_config());
     (config, options)
+}
+
+#[cfg(all(feature = "dns-resolver", feature = "magic-dns"))]
+fn exclude_name_server_ips(config: ResolverConfig, excluded: &[IpAddr]) -> ResolverConfig {
+    let (domain, search, name_servers) = config.into_parts();
+    ResolverConfig::from_parts(
+        domain,
+        search,
+        name_servers
+            .into_iter()
+            .filter(|ns| !excluded.contains(&ns.ip))
+            .collect(),
+    )
+}
+
+#[cfg(all(feature = "dns-resolver", feature = "magic-dns"))]
+fn exclude_magic_dns_fake_ip_from_config(config: ResolverConfig) -> ResolverConfig {
+    let fake_ip: IpAddr = crate::instance::dns_server::MAGIC_DNS_FAKE_IP
+        .parse()
+        .expect("MAGIC_DNS_FAKE_IP is a valid IP literal");
+    exclude_name_server_ips(config, &[fake_ip])
 }
 
 #[cfg(feature = "dns-resolver")]
@@ -726,15 +805,18 @@ impl RuntimeProvider for RuntimeDnsIoProvider {
             // Platforms without physical-default lookup (Android/iOS) land there
             // too — their app-level VPN bypass already keeps DNS off the TUN, and
             // warning about it every query was pure noise.
+            // Some("") maps to `BindDev::Disabled` (explicit OS routing); never
+            // pass `None` here because `direct_connect()` turns `None` into
+            // `BindDev::Auto` which may auto-bind a TUN interface.
             let bind_device = if pin_physical {
-                physical_dns_bind_device(server_addr).await
+                Some(physical_dns_bind_device(server_addr).await.unwrap_or_default())
             } else {
                 Some(String::new())
             };
-            if pin_physical && prefer_physical_bound_dns() && bind_device.is_none() {
+            if pin_physical && prefer_physical_bound_dns() && bind_device.as_deref() == Some("") {
                 tracing::warn!(
                     ?server_addr,
-                    "TUN is active but no physical default iface was found for DNS bind; query may enter TUN"
+                    "TUN is active but no physical iface was found for DNS bind; falling back to unpinned OS routing"
                 );
             }
             let options = TcpBindOptions::default()
@@ -769,15 +851,17 @@ impl RuntimeProvider for RuntimeDnsIoProvider {
         let context = self.context.socket_context();
         let pin_physical = self.context.is_process_default() && physical_default_lookup_supported();
         Box::pin(async move {
+            // See `connect_tcp`: `Some("")` disables interface binding; `None`
+            // would fall through to `BindDev::Auto` on `direct_connect()`.
             let bind_device = if pin_physical {
-                physical_dns_bind_device(server_addr).await
+                Some(physical_dns_bind_device(server_addr).await.unwrap_or_default())
             } else {
                 Some(String::new())
             };
-            if pin_physical && prefer_physical_bound_dns() && bind_device.is_none() {
+            if pin_physical && prefer_physical_bound_dns() && bind_device.as_deref() == Some("") {
                 tracing::warn!(
                     ?server_addr,
-                    "TUN is active but no physical default iface was found for DNS bind; query may enter TUN"
+                    "TUN is active but no physical iface was found for DNS bind; falling back to unpinned OS routing"
                 );
             }
             let options = UdpBindOptions::direct_connect()
@@ -1320,6 +1404,41 @@ mod tests {
         let merged = merge_system_and_fallback(None, fallback);
         let ips: Vec<_> = merged.name_servers().iter().map(|s| s.ip).collect();
         assert_eq!(ips, vec!["119.29.29.29".parse::<IpAddr>().unwrap()]);
+    }
+
+    #[cfg(all(feature = "dns-resolver", feature = "magic-dns"))]
+    #[test]
+    fn magic_dns_fake_ip_is_excluded_from_fallback_resolver_upstreams() {
+        let fake_ip: IpAddr = crate::instance::dns_server::MAGIC_DNS_FAKE_IP
+            .parse()
+            .unwrap();
+        let system = ResolverConfig::from_name_servers(vec![
+            NameServerConfig::udp(fake_ip),
+            NameServerConfig::udp("192.168.10.201".parse().unwrap()),
+        ]);
+        let filtered = exclude_magic_dns_fake_ip_from_config(system);
+        let ips: Vec<_> = filtered.name_servers().iter().map(|s| s.ip).collect();
+        assert_eq!(ips, vec!["192.168.10.201".parse::<IpAddr>().unwrap()]);
+
+        // Search domains from system DNS must survive upstream filtering.
+        let mut with_search = ResolverConfig::from_name_servers(vec![NameServerConfig::udp(fake_ip)]);
+        with_search.add_search("corp.internal.".parse::<hickory_proto::rr::Name>().unwrap());
+        let filtered_with_search = exclude_magic_dns_fake_ip_from_config(with_search);
+        assert_eq!(
+            filtered_with_search.search().len(),
+            1,
+            "system DNS search domains must be preserved"
+        );
+
+        // Even when fake_ip was the only system server, merging fallbacks must
+        // leave a non-empty upstream list (never an empty resolver).
+        let only_fake = ResolverConfig::from_name_servers(vec![NameServerConfig::udp(fake_ip)]);
+        let merged = merge_system_and_fallback(
+            Some(exclude_magic_dns_fake_ip_from_config(only_fake)),
+            get_default_resolver_config(),
+        );
+        assert!(!merged.name_servers().is_empty());
+        assert!(merged.name_servers().iter().all(|ns| ns.ip != fake_ip));
     }
 
     #[test]
