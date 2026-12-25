@@ -4,9 +4,7 @@ use hickory_net::udp::MAX_RECEIVE_BUFFER_SIZE;
 use hickory_net::xfer::Protocol;
 use hickory_proto::rr;
 use hickory_proto::rr::LowerName;
-use hickory_resolver::config::{
-    ConnectionConfig, NameServerConfig, ProtocolConfig, ResolverOpts,
-};
+use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ProtocolConfig, ResolverOpts};
 use hickory_server::server::Server as HickoryDnsServer;
 use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
 use hickory_server::store::forwarder::{ForwardConfig, ForwardZoneHandler};
