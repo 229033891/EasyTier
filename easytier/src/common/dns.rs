@@ -7,7 +7,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, OnceLock, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -68,6 +68,104 @@ static PHYSICAL_DNS_IF_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(feature = "dns-resolver")]
 const PHYSICAL_DNS_IF_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// Consecutive contextual / physically-pinned DNS failures before we stop
+/// binding `IP_UNICAST_IF` and prefer system `getaddrinfo` + unpinned hickory.
+///
+/// Field reproduction: pinned sockets can blackhole while plain OS-routed UDP
+/// to the same upstream still answers in milliseconds. Two misses are enough to
+/// open the breaker without thrashing on a single transient timeout.
+#[cfg(feature = "dns-resolver")]
+const PHYSICAL_DNS_IO_FAILURE_THRESHOLD: u32 = 2;
+
+/// How long physical pinning stays disabled after the breaker opens.
+#[cfg(feature = "dns-resolver")]
+const PHYSICAL_DNS_IO_DEGRADE_TTL: Duration = Duration::from_secs(30);
+
+#[cfg(feature = "dns-resolver")]
+#[derive(Debug, Default)]
+struct PhysicalDnsIoGate {
+    consecutive_failures: u32,
+    /// When `Some`, physically pinned DNS IO is considered unhealthy until this
+    /// instant; sockets fall back to unpinned OS routing and process lookups
+    /// prefer system DNS.
+    degraded_until: Option<Instant>,
+}
+
+#[cfg(feature = "dns-resolver")]
+static PHYSICAL_DNS_IO_GATE: RwLock<PhysicalDnsIoGate> = RwLock::new(PhysicalDnsIoGate {
+    consecutive_failures: 0,
+    degraded_until: None,
+});
+
+/// Test / diagnostic counter: how many times the breaker has opened.
+#[cfg(feature = "dns-resolver")]
+static PHYSICAL_DNS_IO_TRIP_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// Whether underlay DNS sockets should still pin to a physical iface.
+///
+/// Returns `false` while the circuit breaker is open (degraded window).
+#[cfg(feature = "dns-resolver")]
+fn physical_dns_io_should_pin() -> bool {
+    let gate = PHYSICAL_DNS_IO_GATE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match gate.degraded_until {
+        Some(until) if Instant::now() < until => false,
+        _ => true,
+    }
+}
+
+#[cfg(feature = "dns-resolver")]
+fn note_physical_dns_io_success() {
+    let mut gate = PHYSICAL_DNS_IO_GATE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if gate.consecutive_failures != 0 || gate.degraded_until.is_some() {
+        tracing::info!("physical-bound DNS IO recovered; re-enabling iface pin");
+    }
+    gate.consecutive_failures = 0;
+    gate.degraded_until = None;
+}
+
+#[cfg(feature = "dns-resolver")]
+fn note_physical_dns_io_failure() {
+    let mut gate = PHYSICAL_DNS_IO_GATE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Already degraded: keep the window from being extended by every parallel
+    // timeout so recovery probes can resume after the original TTL.
+    if gate
+        .degraded_until
+        .is_some_and(|until| Instant::now() < until)
+    {
+        return;
+    }
+    gate.consecutive_failures = gate.consecutive_failures.saturating_add(1);
+    if gate.consecutive_failures < PHYSICAL_DNS_IO_FAILURE_THRESHOLD {
+        return;
+    }
+    gate.consecutive_failures = 0;
+    gate.degraded_until = Some(Instant::now() + PHYSICAL_DNS_IO_DEGRADE_TTL);
+    PHYSICAL_DNS_IO_TRIP_COUNT.fetch_add(1, Ordering::Relaxed);
+    tracing::warn!(
+        degrade_ttl = ?PHYSICAL_DNS_IO_DEGRADE_TTL,
+        "physical-bound DNS IO circuit open; falling back to OS routing / system DNS"
+    );
+}
+
+#[cfg(all(feature = "dns-resolver", test))]
+fn reset_physical_dns_io_gate() {
+    let mut gate = PHYSICAL_DNS_IO_GATE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *gate = PhysicalDnsIoGate::default();
+    PHYSICAL_DNS_IO_TRIP_COUNT.store(0, Ordering::Relaxed);
+}
+
+/// Serialize breaker unit tests that mutate the process-wide gate.
+#[cfg(all(feature = "dns-resolver", test))]
+static PHYSICAL_DNS_IO_GATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Outer wall-clock budget for a single hickory lookup on the STUN / host path.
 ///
@@ -797,7 +895,11 @@ impl RuntimeProvider for RuntimeDnsIoProvider {
         wait_for: Option<Duration>,
     ) -> Pin<Box<dyn Send + Future<Output = io::Result<Self::Tcp>>>> {
         let context = self.context.socket_context();
-        let pin_physical = self.context.is_process_default() && physical_default_lookup_supported();
+        // Circuit breaker: after repeated pin blackholes, skip `IP_UNICAST_IF`
+        // and let the OS route (plain UDP worked in field while pinned did not).
+        let pin_physical = self.context.is_process_default()
+            && physical_default_lookup_supported()
+            && physical_dns_io_should_pin();
         Box::pin(async move {
             // Desktop process-default DNS: pin to the physical default so exit
             // TUN /0 cannot swallow queries. Netns / SO_MARK / VPN-protect paths
@@ -849,7 +951,9 @@ impl RuntimeProvider for RuntimeDnsIoProvider {
         server_addr: SocketAddr,
     ) -> Pin<Box<dyn Send + Future<Output = io::Result<Self::Udp>>>> {
         let context = self.context.socket_context();
-        let pin_physical = self.context.is_process_default() && physical_default_lookup_supported();
+        let pin_physical = self.context.is_process_default()
+            && physical_default_lookup_supported()
+            && physical_dns_io_should_pin();
         Box::pin(async move {
             // See `connect_tcp`: `Some("")` disables interface binding; `None`
             // would fall through to `BindDev::Auto` on `direct_connect()`.
@@ -904,35 +1008,43 @@ impl RuntimeDnsResolver {
         context: RuntimeDnsIoContext,
         host: String,
     ) -> anyhow::Result<Vec<IpAddr>> {
+        // Only score the process-default pin path; netns / mark / VPN-protect
+        // callers have their own bypass and must not trip the desktop breaker.
+        // Success while already degraded (unpinned OS routing) must not clear
+        // the window early — otherwise the next query re-pins and may thrash.
+        let track_pin_health = context.is_process_default();
+        let was_pinning = track_pin_health && physical_dns_io_should_pin();
         let resolver = Self::contextual_resolver(context);
         let lookup = resolver.lookup_ip(host.clone());
-        let response = match tokio::time::timeout(HICKORY_LOOKUP_TIMEOUT, lookup).await {
-            Ok(result) => result
-                .with_context(|| format!("contextual hickory lookup_ip failed, host: {host}"))?,
-            Err(_) => anyhow::bail!(
+        let result = match tokio::time::timeout(HICKORY_LOOKUP_TIMEOUT, lookup).await {
+            Ok(Ok(response)) => Ok(response.iter().collect()),
+            Ok(Err(err)) => Err(err).with_context(|| {
+                format!("contextual hickory lookup_ip failed, host: {host}")
+            }),
+            Err(_) => Err(anyhow::anyhow!(
                 "contextual hickory lookup_ip timed out after {:?}, host: {host}",
                 HICKORY_LOOKUP_TIMEOUT
-            ),
+            )),
         };
-        Ok(response.iter().collect())
+        if track_pin_health {
+            match &result {
+                Ok(_) if was_pinning => note_physical_dns_io_success(),
+                Ok(_) => {}
+                Err(_) => note_physical_dns_io_failure(),
+            }
+        }
+        result
     }
 
+    /// System `getaddrinfo` first, then process-default (unpinned) hickory.
+    ///
+    /// Used when TUN is absent, or when the physical-pin circuit breaker is open /
+    /// a pinned lookup just failed — never block control-plane DNS on a dead pin.
     #[cfg(feature = "dns-resolver")]
-    async fn resolve_process_ips(&self, host: &str) -> anyhow::Result<Vec<IpAddr>> {
-        // Only force underlay-bound DNS when a TUN exclude is registered (exit
-        // risk). Otherwise keep the historical system resolver + unprotected
-        // hickory fallback so split-horizon / corp DNS keep working.
-        if prefer_physical_bound_dns() {
-            return Self::resolve_contextual_with_hickory(
-                RuntimeDnsIoContext {
-                    netns: None,
-                    socket_mark: None,
-                },
-                host.to_owned(),
-            )
-            .await;
-        }
-
+    async fn resolve_system_then_unpinned_hickory(
+        &self,
+        host: &str,
+    ) -> anyhow::Result<Vec<IpAddr>> {
         let system_host = host.to_owned();
         self.system_dns
             .resolve(
@@ -960,6 +1072,45 @@ impl RuntimeDnsResolver {
                 },
             )
             .await
+    }
+
+    #[cfg(feature = "dns-resolver")]
+    async fn resolve_process_ips(&self, host: &str) -> anyhow::Result<Vec<IpAddr>> {
+        // Only force underlay-bound DNS when a TUN exclude is registered (exit
+        // risk). Otherwise keep the historical system resolver + unprotected
+        // hickory fallback so split-horizon / corp DNS keep working.
+        if prefer_physical_bound_dns() {
+            // Breaker open: skip the 5s pinned tax and go straight to system /
+            // unpinned hickory. Real traffic after the degrade TTL re-probes pin.
+            if !physical_dns_io_should_pin() {
+                tracing::debug!(
+                    %host,
+                    "physical DNS IO degraded; using system/unpinned resolver"
+                );
+                return self.resolve_system_then_unpinned_hickory(host).await;
+            }
+            match Self::resolve_contextual_with_hickory(
+                RuntimeDnsIoContext {
+                    netns: None,
+                    socket_mark: None,
+                },
+                host.to_owned(),
+            )
+            .await
+            {
+                Ok(ips) => return Ok(ips),
+                Err(err) => {
+                    tracing::warn!(
+                        ?err,
+                        %host,
+                        "physical-bound DNS failed; falling back to system/unpinned resolver"
+                    );
+                    return self.resolve_system_then_unpinned_hickory(host).await;
+                }
+            }
+        }
+
+        self.resolve_system_then_unpinned_hickory(host).await
     }
 
     #[cfg(feature = "dns-resolver")]
@@ -1163,7 +1314,9 @@ pub async fn socket_addrs(
     default_port_number: impl Fn() -> Option<u16>,
 ) -> Result<Vec<SocketAddr>, Error> {
     #[cfg(feature = "dns-resolver")]
-    let allow_system = !prefer_physical_bound_dns();
+    // Prefer system DNS when TUN is absent, or when physical-pin IO is degraded
+    // (breaker open) so peer/config dials are not stuck on a blackholed pin.
+    let allow_system = !prefer_physical_bound_dns() || !physical_dns_io_should_pin();
     #[cfg(not(feature = "dns-resolver"))]
     let allow_system = true;
     socket_addrs_with_system_resolver(url, default_port_number, allow_system).await
@@ -1217,12 +1370,10 @@ async fn socket_addrs_with_system_resolver(
         .await
         {
             Ok(ips) => ips,
-            Err(bound_err) if prefer_physical_bound_dns() => {
-                return Err(Error::AnyhowError(bound_err.context(format!(
-                    "underlay-bound dns lookup_ip failed, host: {host}, port: {port}"
-                ))));
-            }
             Err(bound_err) => {
+                // Always attempt unpinned hickory after a pin failure (including
+                // when TUN is active). Returning hard errors here starved
+                // config-server / STUN dials whenever the pin path blackholed.
                 tracing::warn!(
                     ?bound_err,
                     %host,
@@ -1454,6 +1605,53 @@ mod tests {
                 socket_mark: Some(0),
             }
         );
+    }
+
+    #[cfg(feature = "dns-resolver")]
+    #[test]
+    fn physical_dns_io_breaker_opens_after_threshold_and_recovers_on_success() {
+        let _lock = PHYSICAL_DNS_IO_GATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reset_physical_dns_io_gate();
+        assert!(physical_dns_io_should_pin());
+        assert_eq!(PHYSICAL_DNS_IO_TRIP_COUNT.load(Ordering::Relaxed), 0);
+
+        // One failure stays under the threshold.
+        note_physical_dns_io_failure();
+        assert!(physical_dns_io_should_pin());
+        assert_eq!(PHYSICAL_DNS_IO_TRIP_COUNT.load(Ordering::Relaxed), 0);
+
+        // Second failure opens the breaker.
+        note_physical_dns_io_failure();
+        assert!(!physical_dns_io_should_pin());
+        assert_eq!(PHYSICAL_DNS_IO_TRIP_COUNT.load(Ordering::Relaxed), 1);
+
+        // Extra failures while already degraded must not extend / re-trip.
+        note_physical_dns_io_failure();
+        assert!(!physical_dns_io_should_pin());
+        assert_eq!(PHYSICAL_DNS_IO_TRIP_COUNT.load(Ordering::Relaxed), 1);
+
+        // A successful lookup clears the degrade window immediately.
+        note_physical_dns_io_success();
+        assert!(physical_dns_io_should_pin());
+        reset_physical_dns_io_gate();
+    }
+
+    #[cfg(feature = "dns-resolver")]
+    #[test]
+    fn physical_dns_io_breaker_success_clears_partial_failure_streak() {
+        let _lock = PHYSICAL_DNS_IO_GATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reset_physical_dns_io_gate();
+        note_physical_dns_io_failure();
+        note_physical_dns_io_success();
+        note_physical_dns_io_failure();
+        // Streak reset after success: still one short of the threshold.
+        assert!(physical_dns_io_should_pin());
+        assert_eq!(PHYSICAL_DNS_IO_TRIP_COUNT.load(Ordering::Relaxed), 0);
+        reset_physical_dns_io_gate();
     }
 
     #[tokio::test]
