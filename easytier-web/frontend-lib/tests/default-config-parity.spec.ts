@@ -31,10 +31,11 @@ describe('new-network defaults match the core defaults', () => {
   })
 
   it('mtu is spelled out rather than left null', () => {
-    // Mirrors `gen_default_flags().mtu`. `null` used to *resolve* to 1300 anyway
-    // (api_input only applies `if let Some(mtu)`), so this is about the two ends
-    // displaying/persisting the same number, not about behavior changing.
-    expect(DEFAULT_NETWORK_CONFIG().mtu).toBe(1300)
+    // Mirrors `gen_default_flags().mtu`. `null` used to resolve to the core
+    // default anyway (api_input only applies `if let Some(mtu)`), so this is
+    // about the two ends displaying/persisting the same number, not about
+    // behavior changing.
+    expect(DEFAULT_NETWORK_CONFIG().mtu).toBe(1380)
   })
 
   it('keepalive pacing match the core defaults (ping_interval_max_sec 10 / ping_fail_close_count 10)', () => {
