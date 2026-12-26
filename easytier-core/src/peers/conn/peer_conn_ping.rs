@@ -1430,8 +1430,14 @@ mod tests {
         );
         // try_send + LocalCongestion: must not block behind a full data ring, and
         // must not be scored as a keepalive/path miss by callers.
+        // `do_pingpong_once` now waits up to `CONTROL_EGRESS_WAIT_FLOOR` (50 ms)
+        // for a slot before reporting `LocalCongestion`, so an outer timeout
+        // equal to that budget makes the test race the inner timer (it passed
+        // or failed within the same 50 ms tick depending on poll order). Give
+        // the bounded wait clear headroom while still failing on an unbounded
+        // block.
         let response = timeout(
-            Duration::from_millis(50),
+            CONTROL_EGRESS_WAIT_FLOOR + Duration::from_millis(250),
             pinger.do_pingpong_once(&mut receiver, 1, None, PING_WAIT_TIMEOUT),
         )
         .await
