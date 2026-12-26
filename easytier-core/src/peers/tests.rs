@@ -740,3 +740,80 @@ async fn peer_conn_egress_fair_queue_delivers_all_packets_in_order() {
         "server received more packets than were sent"
     );
 }
+
+/// A listener that restarted (or lost its session state) receives `Ping` before
+/// any handshake: the sender still believes the old PeerConn is alive. The
+/// listener must bounce a `Rehandshake` hint instead of a generic protocol
+/// error, so the sender tears the stale conn down and re-dials right away
+/// (otherwise it keeps pinging a dead session until its own keepalive gives up).
+#[tokio::test]
+async fn server_handshake_bounces_rehandshake_hint_on_stale_ping() {
+    let peer_session_store = Arc::new(PeerSessionStore::new());
+    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+    let client_ctx = Arc::new(NoopPeerContext::default());
+    let server_ctx = Arc::new(NoopPeerContext::default());
+    let client = PeerConn::new(1, client_ctx, client_tunnel, peer_session_store.clone());
+    let mut server = PeerConn::new(2, server_ctx, server_tunnel, peer_session_store);
+
+    let mut ping = ZCPacket::new_with_payload(&[]);
+    ping.fill_peer_manager_hdr(1, 2, PacketType::Ping as u8);
+
+    let (send_ret, server_ret) =
+        tokio::join!(client.send_msg(ping), server.do_handshake_as_server());
+    send_ret.unwrap();
+    let err = server_ret.expect_err("a stale Ping must not complete a handshake");
+    assert!(
+        err.to_string()
+            .contains("stale peer session during handshake"),
+        "unexpected error: {err:?}"
+    );
+
+    let hint = timeout(
+        Duration::from_secs(1),
+        client.recv_next_peer_manager_packet(None),
+    )
+    .await
+    .expect("re-handshake hint must arrive promptly")
+    .unwrap();
+    let hdr = hint.peer_manager_header().expect("hint carries a header");
+    assert_eq!(hdr.packet_type, PacketType::Rehandshake as u8);
+    assert_eq!(hdr.from_peer_id.get(), 2);
+    assert_eq!(hdr.to_peer_id.get(), 1);
+}
+
+/// The receiving end of the hint: an established PeerConn that gets
+/// `Rehandshake` closes itself immediately, so the connector re-dials and
+/// handshakes from scratch.
+#[tokio::test]
+async fn recv_loop_closes_conn_on_rehandshake() {
+    let peer_session_store = Arc::new(PeerSessionStore::new());
+    let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+    let client_ctx = Arc::new(NoopPeerContext::default());
+    let server_ctx = Arc::new(NoopPeerContext::default());
+    let mut client = PeerConn::new(1, client_ctx, client_tunnel, peer_session_store.clone());
+    let mut server = PeerConn::new(2, server_ctx, server_tunnel, peer_session_store);
+
+    let (client_ret, server_ret) = tokio::join!(
+        client.do_handshake_as_client(),
+        server.do_handshake_as_server()
+    );
+    client_ret.unwrap();
+    server_ret.unwrap();
+
+    let (client_tx, _client_rx) = create_packet_recv_chan();
+    let (server_tx, _server_rx) = create_packet_recv_chan();
+    client.start_recv_loop(client_tx).await;
+    server.start_recv_loop(server_tx).await;
+
+    let mut hint = ZCPacket::new_with_payload(&[]);
+    hint.fill_peer_manager_hdr(1, 2, PacketType::Rehandshake as u8);
+    client.send_msg(hint).await.unwrap();
+
+    timeout(Duration::from_secs(1), async {
+        while !server.is_closed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("server conn must close when it receives a Rehandshake hint");
+}

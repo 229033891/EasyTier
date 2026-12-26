@@ -129,6 +129,7 @@ impl PeerSessionTunnelFilter {
             || hdr.packet_type == PacketType::NoiseHandshakeMsg3 as u8
             || hdr.packet_type == PacketType::RelayHandshake as u8
             || hdr.packet_type == PacketType::RelayHandshakeAck as u8
+            || hdr.packet_type == PacketType::Rehandshake as u8
             || hdr.packet_type == PacketType::Ping as u8
             || hdr.packet_type == PacketType::Pong as u8
     }
@@ -273,6 +274,29 @@ impl PeerConnCloseNotify {
     pub fn is_closed(&self) -> bool {
         self.sender.lock().unwrap().is_none()
     }
+}
+
+/// First packet types that only an *already established* peer (or a peer that
+/// still believes the session is alive) sends. Seeing one before our handshake
+/// means the remote holds a stale PeerConn for a session this node lost
+/// (restart / teardown race) — distinct from garbage traffic that should just
+/// be rejected as `unexpected packet type`.
+pub(crate) fn is_stale_session_first_packet(packet_type: u8) -> bool {
+    matches!(
+        packet_type,
+        t if t == PacketType::Data as u8
+            || t == PacketType::Ping as u8
+            || t == PacketType::Pong as u8
+            || t == PacketType::RpcReq as u8
+            || t == PacketType::RpcResp as u8
+            || t == PacketType::ForeignNetworkPacket as u8
+            || t == PacketType::KcpSrc as u8
+            || t == PacketType::KcpDst as u8
+            || t == PacketType::QuicSrc as u8
+            || t == PacketType::QuicDst as u8
+            || t == PacketType::DataWithKcpSrcModified as u8
+            || t == PacketType::DataWithQuicSrcModified as u8
+    )
 }
 
 pub struct PeerConn {
@@ -681,6 +705,25 @@ impl PeerConn {
         Ok(())
     }
 
+    /// Tell `remote_peer_id` that it is talking to a session this node no longer
+    /// has, so it closes its stale PeerConn and re-dials with a fresh handshake.
+    ///
+    /// Best-effort: the hint is one unencrypted, header-only packet sent on the
+    /// raw sink (it must work before any session keys exist, see
+    /// [`PeerSessionTunnelFilter::should_skip_encrypt`]).
+    async fn send_rehandshake_hint(&self, remote_peer_id: PeerId) -> Result<(), Error> {
+        let mut pkt = ZCPacket::new_with_payload(&[]);
+        pkt.fill_peer_manager_hdr(
+            self.my_peer_id,
+            remote_peer_id,
+            PacketType::Rehandshake as u8,
+        );
+        self.sink
+            .send(pkt)
+            .await
+            .map_err(|e| Error::WaitRespError(format!("send re-handshake hint error: {e:?}")))
+    }
+
     fn decode_handshake_packet(pkt: &ZCPacket) -> Result<HandshakeRequest, Error> {
         let Some(peer_mgr_hdr) = pkt.peer_manager_header() else {
             return Err(Error::WaitRespError(
@@ -708,7 +751,7 @@ impl PeerConn {
         Ok(rsp)
     }
 
-    async fn recv_next_peer_manager_packet(
+    pub(crate) async fn recv_next_peer_manager_packet(
         &self,
         expected_pkt_type: Option<PacketType>,
     ) -> Result<ZCPacket, Error> {
@@ -1357,6 +1400,38 @@ impl PeerConn {
             let send_digest = self.get_network_identity() == self.context.network_identity();
             self.send_handshake(send_digest, &self.get_network_identity().network_name)
                 .await?;
+        } else if is_stale_session_first_packet(hdr.packet_type) {
+            // The peer talks to us as if this tunnel already carried an
+            // established PeerConn (Ping/Pong/Data/RPC before any handshake):
+            // typical when our instance restarted and lost its session state
+            // while the remote side still holds the old PeerConn. Rejecting with
+            // a generic error leaves the remote pinging a dead session until its
+            // own keepalive gives up (tens of seconds), and every inbound retry
+            // pays the 5s first-packet wait. Instead, bounce a `Rehandshake`
+            // hint so the remote tears the stale conn down and re-dials at once.
+            let first_type = hdr.packet_type;
+            let remote_peer_id = first_pkt
+                .get_src_peer_id()
+                .filter(|id| *id != PeerId::default() && *id != self.my_peer_id);
+            if let Some(remote_peer_id) = remote_peer_id
+                && let Err(e) = self.send_rehandshake_hint(remote_peer_id).await
+            {
+                tracing::debug!(
+                    ?remote_peer_id,
+                    error = ?e,
+                    "failed to send re-handshake hint for stale peer session"
+                );
+            }
+            return Err(Error::WaitRespError(match remote_peer_id {
+                Some(remote_peer_id) => format!(
+                    "stale peer session during handshake (first packet type: {first_type}); \
+                     re-handshake hint sent to peer {remote_peer_id:?}"
+                ),
+                None => format!(
+                    "stale peer session during handshake (first packet type: {first_type}); \
+                     no source peer id to notify"
+                ),
+            }));
         } else {
             return Err(Error::WaitRespError(format!(
                 "unexpected packet type during handshake: {}",
@@ -1428,6 +1503,8 @@ impl PeerConn {
             conn_id: self.conn_id,
             origin: self.origin,
         };
+        let recv_peer_id = self.get_peer_id();
+        let my_peer_id = self.my_peer_id;
         let control_network_name = conn_info_for_instrument.network_name.clone();
 
         let is_foreign_network =
@@ -1609,6 +1686,23 @@ impl PeerConn {
                                 "peer conn dropped late Pong: probe stopped waiting first"
                             );
                         }
+                    } else if peer_mgr_hdr.packet_type == PacketType::Rehandshake as u8
+                        && peer_mgr_hdr.from_peer_id.get() == recv_peer_id
+                        && peer_mgr_hdr.to_peer_id.get() == my_peer_id
+                    {
+                        // The remote listener saw one of our packets on a session
+                        // it has no state for (we hold a stale PeerConn after its
+                        // restart / teardown race). Close this conn so the
+                        // connector re-dials and handshakes from scratch.
+                        // Header must address this exact conn: the hint is sent
+                        // unencrypted before any session keys exist, so do not
+                        // let a stray/mismatched header tear down a live conn.
+                        tracing::info!(
+                            peer_id = recv_peer_id,
+                            %control_network_name,
+                            "peer requested re-handshake; closing stale peer conn"
+                        );
+                        break;
                     } else if send_peer_packet_to_chan(&sender, zc_packet, ingress)
                         .await
                         .is_err()

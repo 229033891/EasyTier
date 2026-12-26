@@ -74,6 +74,7 @@ impl AcceptedTunnelHandler for PeerAcceptedTunnelHandler {
             let is_same_network = message.contains("is from the same network");
             let is_handshake_timeout =
                 message.contains("timed out waiting for first handshake packet");
+            let is_stale_session = message.contains("stale peer session during handshake");
             if is_same_network {
                 tracing::warn!(
                     %remote_url,
@@ -87,6 +88,13 @@ impl AcceptedTunnelHandler for PeerAcceptedTunnelHandler {
                     %local_url,
                     ?error,
                     "handle conn error (inbound handshake timeout, ignored)"
+                );
+            } else if is_stale_session {
+                tracing::warn!(
+                    %remote_url,
+                    %local_url,
+                    ?error,
+                    "handle conn error (stale peer session, re-handshake hint sent)"
                 );
             } else {
                 tracing::error!(%remote_url, %local_url, ?error, "handle conn error");

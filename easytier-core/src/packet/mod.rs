@@ -99,6 +99,12 @@ pub enum PacketType {
     NoiseHandshakeMsg3 = 15,
     RelayHandshake = 20,
     RelayHandshakeAck = 21,
+    /// Sent by a listener that received a non-handshake packet (e.g. `Ping`)
+    /// from a peer that still holds a session this node no longer knows about
+    /// (local instance restart, conn teardown race). The receiver tears that
+    /// stale PeerConn down so its connector re-dials and performs a fresh
+    /// handshake. Unknown to older peers (they drop it as an unhandled packet).
+    Rehandshake = 22,
 
     // used internally,
     DataWithKcpSrcModified = 18,
