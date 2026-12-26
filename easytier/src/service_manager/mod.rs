@@ -533,15 +533,7 @@ mod win_service_manager {
                 .current_state;
             if initial_state != ServiceState::Stopped {
                 configure_failure_actions(&service, true)?;
-                let stop_result = (|| -> io::Result<()> {
-                    if initial_state != ServiceState::StopPending {
-                        // Already stopping: only wait. Otherwise request stop.
-                        // Ignore stop errors that race with an in-flight stop;
-                        // wait_until_service_stopped is the source of truth.
-                        let _ = service.stop();
-                    }
-                    wait_until_service_stopped(&service, Duration::from_secs(30))
-                })();
+                let stop_result = stop_service_before_update(&service, initial_state);
                 if let Err(err) = stop_result {
                     // Best-effort restore so a failed update does not leave
                     // failure actions permanently cleared.
@@ -568,6 +560,20 @@ mod win_service_manager {
 
             Ok(())
         }
+    }
+
+    /// Stop a running service before rewriting its SCM config, then wait for it
+    /// to reach `Stopped`. `StopPending` means a stop is already in flight, so
+    /// only wait; stop errors racing with that stop are ignored and
+    /// [`wait_until_service_stopped`] is the source of truth.
+    fn stop_service_before_update(
+        service: &Service,
+        initial_state: ServiceState,
+    ) -> io::Result<()> {
+        if initial_state != ServiceState::StopPending {
+            let _ = service.stop();
+        }
+        wait_until_service_stopped(service, Duration::from_secs(30))
     }
 
     fn wait_until_service_stopped(service: &Service, timeout: Duration) -> io::Result<()> {
