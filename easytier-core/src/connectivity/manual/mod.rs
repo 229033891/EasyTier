@@ -423,22 +423,49 @@ impl ManualConnectorOptions {
 /// success or when the connector is re-added.
 const MAX_MANUAL_RECONNECT_BACKOFF: Duration = Duration::from_secs(30);
 
+/// Cap for a connector that had a live connection before the current outage.
+///
+/// A transient link flap (netns link down/up, Wi-Fi roam, brief carrier loss)
+/// is not a blackholed underlay: the peer is usually back within seconds.
+/// Escalating straight to the 30s cap leaves a previously healthy connector
+/// asleep long after the path recovered, so keep redials short for a while
+/// after it first fails. Prolonged outages still escalate past the window.
+const FLAP_RECOVERY_BACKOFF_CAP: Duration = Duration::from_secs(2);
+/// How long the short flap-recovery cap applies after the first failure.
+const FLAP_RECOVERY_WINDOW: Duration = Duration::from_secs(60);
+
 /// Consecutive-failure gate for one connector URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ReconnectBackoff {
     consecutive_failures: u32,
+    /// When the current failure streak started; anchors the flap window.
+    first_failure_at: std::time::Instant,
     next_attempt: std::time::Instant,
 }
 
 impl ReconnectBackoff {
-    fn after_failure(now: std::time::Instant, consecutive_failures: u32, base: Duration) -> Self {
+    fn after_failure(
+        now: std::time::Instant,
+        consecutive_failures: u32,
+        base: Duration,
+        previously_connected: bool,
+        first_failure_at: std::time::Instant,
+    ) -> Self {
         // 1st failure → base, 2nd → 2×base, 3rd → 4×base … capped.
         let exponent = consecutive_failures.saturating_sub(1).min(16);
-        let delay = base
-            .saturating_mul(1u32 << exponent)
-            .min(MAX_MANUAL_RECONNECT_BACKOFF);
+        let recovering_flap = previously_connected
+            && now.saturating_duration_since(first_failure_at) < FLAP_RECOVERY_WINDOW;
+        let max_delay = if recovering_flap {
+            FLAP_RECOVERY_BACKOFF_CAP
+                .max(base)
+                .min(MAX_MANUAL_RECONNECT_BACKOFF)
+        } else {
+            MAX_MANUAL_RECONNECT_BACKOFF
+        };
+        let delay = base.saturating_mul(1u32 << exponent).min(max_delay);
         Self {
             consecutive_failures,
+            first_failure_at,
             next_attempt: now + delay,
         }
     }
@@ -455,6 +482,10 @@ struct ManualConnectorState {
     removed: DashSet<Url>,
     /// Per-connector consecutive failure gate (see [`ReconnectBackoff`]).
     reconnect_backoff: DashMap<Url, ReconnectBackoff>,
+    /// Connectors that completed at least one live connection since being
+    /// added. Used to keep the post-flap retry short instead of immediately
+    /// treating the peer as a blackholed underlay.
+    previously_connected: DashSet<Url>,
     state_lock: Mutex<()>,
 }
 
@@ -574,6 +605,7 @@ where
         validate_manual_url(&url)?;
         let _state_guard = lock(&self.data.state.state_lock);
         self.data.state.reconnect_backoff.remove(&url);
+        self.data.state.previously_connected.remove(&url);
         self.data.state.removed.remove(&url);
         if !self.data.state.reconnecting.contains(&url) {
             self.data.state.connectors.insert(url);
@@ -587,6 +619,7 @@ where
         let _state_guard = lock(&self.data.state.state_lock);
         if self.data.state.connectors.remove(url).is_some() {
             self.data.state.reconnect_backoff.remove(url);
+            self.data.state.previously_connected.remove(url);
             tracing::warn!(%url, "manual connector removed");
             return true;
         }
@@ -597,18 +630,21 @@ where
         {
             let _ = self.data.state.connectors.remove(&configured);
             self.data.state.reconnect_backoff.remove(&configured);
+            self.data.state.previously_connected.remove(&configured);
             tracing::warn!(%url, %configured, "manual connector removed via active/candidate URL");
             return true;
         }
         if self.data.state.reconnecting.contains(url) {
             self.data.state.removed.insert(url.clone());
             self.data.state.reconnect_backoff.remove(url);
+            self.data.state.previously_connected.remove(url);
             return true;
         }
         if let Some(configured) =
             find_configured_connector_for_url(&self.data.state.reconnecting, url, &preference)
         {
             self.data.state.reconnect_backoff.remove(&configured);
+            self.data.state.previously_connected.remove(&configured);
             self.data.state.removed.insert(configured);
             return true;
         }
@@ -619,6 +655,7 @@ where
         let _state_guard = lock(&self.data.state.state_lock);
         self.data.state.connectors.clear();
         self.data.state.reconnect_backoff.clear();
+        self.data.state.previously_connected.clear();
         for url in self.data.state.reconnecting.iter() {
             self.data.state.removed.insert(url.key().clone());
         }
@@ -681,18 +718,27 @@ where
                             // up again before the backoff entry exists.
                             if result.is_ok() {
                                 task_data.state.reconnect_backoff.remove(&url);
+                                task_data.state.previously_connected.insert(url.clone());
                             } else {
-                                let consecutive_failures = task_data
+                                let now = std::time::Instant::now();
+                                let previous = task_data
                                     .state
                                     .reconnect_backoff
                                     .get(&url)
-                                    .map(|entry| entry.consecutive_failures)
+                                    .map(|entry| *entry);
+                                let consecutive_failures = previous
+                                    .map(|backoff| backoff.consecutive_failures)
                                     .unwrap_or(0)
                                     .saturating_add(1);
+                                let first_failure_at = previous
+                                    .map(|backoff| backoff.first_failure_at)
+                                    .unwrap_or(now);
                                 let backoff = ReconnectBackoff::after_failure(
-                                    std::time::Instant::now(),
+                                    now,
                                     consecutive_failures,
                                     task_data.options.reconnect_interval,
+                                    task_data.state.previously_connected.contains(&url),
+                                    first_failure_at,
                                 );
                                 task_data
                                     .state
@@ -790,9 +836,11 @@ where
         .filter_map(|entry| {
             let url = entry.key();
             if active_client_url_for_connector(&peer_manager, url, &preference).is_some() {
-                // Recovered: forget the failure streak so the next outage starts
-                // again at the base interval.
+                // Still/recovered live: forget the failure streak so the next
+                // outage starts again at the base interval, and remember that
+                // this URL had a working path (short flap-recovery retries).
                 data.state.reconnect_backoff.remove(url);
+                data.state.previously_connected.insert(url.clone());
                 return None;
             }
             // Backed off after consecutive failures? Leave it in `connectors`
@@ -1820,23 +1868,63 @@ mod tests {
         let base = Duration::from_secs(1);
         let now = std::time::Instant::now();
 
-        let first = ReconnectBackoff::after_failure(now, 1, base);
+        let first = ReconnectBackoff::after_failure(now, 1, base, false, now);
         assert_eq!(first.consecutive_failures, 1);
+        assert_eq!(first.first_failure_at, now);
         assert_eq!(first.next_attempt - now, Duration::from_secs(1));
         assert!(!first.due(now));
         assert!(first.due(now + Duration::from_secs(1)));
 
-        let second = ReconnectBackoff::after_failure(now, 2, base);
+        let second = ReconnectBackoff::after_failure(now, 2, base, false, now);
         assert_eq!(second.next_attempt - now, Duration::from_secs(2));
 
-        let fifth = ReconnectBackoff::after_failure(now, 5, base);
+        let fifth = ReconnectBackoff::after_failure(now, 5, base, false, now);
         assert_eq!(fifth.next_attempt - now, Duration::from_secs(16));
 
         // Capped: never further apart than MAX_MANUAL_RECONNECT_BACKOFF, even
         // after the exponent clamp (u32::MAX must not shift-overflow).
         for failures in [10u32, 40, u32::MAX] {
-            let capped = ReconnectBackoff::after_failure(now, failures, base);
+            let capped = ReconnectBackoff::after_failure(now, failures, base, false, now);
             assert_eq!(capped.next_attempt - now, MAX_MANUAL_RECONNECT_BACKOFF);
         }
+    }
+
+    #[test]
+    fn reconnect_backoff_keeps_flap_cap_for_previously_connected_connectors() {
+        let base = Duration::from_secs(1);
+        let first_failure = std::time::Instant::now();
+
+        // A connector that had a live path before the outage stays at the
+        // short flap cap well past the old 8s/16s backoff steps.
+        let first = ReconnectBackoff::after_failure(first_failure, 1, base, true, first_failure);
+        assert_eq!(first.next_attempt - first_failure, Duration::from_secs(1));
+
+        for failures in [2u32, 3, 5, 10, 40] {
+            let at = first_failure + Duration::from_secs(20);
+            let backoff = ReconnectBackoff::after_failure(at, failures, base, true, first_failure);
+            assert!(
+                backoff.next_attempt - at <= FLAP_RECOVERY_BACKOFF_CAP,
+                "failures={failures} delayed {:?}",
+                backoff.next_attempt - at
+            );
+            assert_eq!(backoff.first_failure_at, first_failure);
+        }
+
+        // Past the flap window a still-dead connector resumes full escalation.
+        let beyond_window = first_failure + FLAP_RECOVERY_WINDOW + Duration::from_secs(1);
+        let escalated =
+            ReconnectBackoff::after_failure(beyond_window, 5, base, true, first_failure);
+        assert_eq!(
+            escalated.next_attempt - beyond_window,
+            Duration::from_secs(16)
+        );
+    }
+
+    #[test]
+    fn never_connected_connector_still_uses_full_backoff() {
+        let base = Duration::from_secs(1);
+        let now = std::time::Instant::now();
+        let backoff = ReconnectBackoff::after_failure(now, 5, base, false, now);
+        assert_eq!(backoff.next_attempt - now, Duration::from_secs(16));
     }
 }
