@@ -8,8 +8,9 @@ use std::{
     time::Duration,
 };
 
+use anyhow::Context as _;
 use async_trait::async_trait;
-use dashmap::DashSet;
+use dashmap::{DashMap, DashSet};
 use percent_encoding::percent_decode_str;
 use quanta::Instant;
 use rand::seq::IndexedRandom;
@@ -223,31 +224,83 @@ where
         let connected = if transport == ManualTransport::ByteStream {
             ConnectedTransport::ByteStream(self.host.connect_byte_stream(&endpoint.url).await?)
         } else {
-            let remote_addr = resolve_url_addrs(
+            let context = self.options.socket_context(transport, ip_version);
+            let addrs = resolve_url_addrs(
                 &endpoint.url,
                 manual_default_port(&endpoint.url),
-                self.options.socket_context(transport, ip_version),
+                context,
                 self.dns.as_ref(),
             )
-            .await?
-            .choose(&mut rand::rng())
-            .copied()
-            .ok_or(TunnelError::NoDnsRecordFound(ip_version))?;
-            connect_resolved(
-                self.host.clone(),
-                transport,
-                remote_addr,
-                Vec::new(),
-                self.options.tcp_bind.clone(),
-                self.options.udp_bind.clone(),
-            )
-            .await?
+            .await?;
+            // Same failover contract as the peer reconnect path
+            // ([`reconnect`]): try every resolved address in a bounded budget
+            // instead of picking one at random. A dual-stack host with a
+            // blackholed IPv6 default used to lose the coin flip and burn the
+            // whole dial budget on an unreachable address.
+            let attempt_budget = self
+                .options
+                .connect_timeout(&endpoint.url, self.protocol.as_ref());
+            let budget = (attempt_budget.saturating_mul(3)).max(Duration::from_secs(4));
+            let ordered = order_dial_addrs(addrs);
+            let started = std::time::Instant::now();
+            let mut last_error: Option<anyhow::Error> = None;
+            let mut connected = None;
+            for addr in ordered {
+                let remaining = budget.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    break;
+                }
+                let this_attempt = attempt_budget.min(remaining);
+                match crate::foundation::time::timeout(
+                    this_attempt,
+                    connect_resolved(
+                        self.host.clone(),
+                        transport,
+                        addr,
+                        Vec::new(),
+                        self.options.tcp_bind.clone(),
+                        self.options.udp_bind.clone(),
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(conn)) => {
+                        connected = Some(conn);
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        last_error = Some(e.context(format!("dial {addr} ({})", endpoint.url)));
+                    }
+                    Err(_) => {
+                        last_error = Some(anyhow::anyhow!(
+                            "dial {addr} ({}) timed out after {this_attempt:?}",
+                            endpoint.url
+                        ));
+                    }
+                }
+            }
+            let Some(connected) = connected else {
+                return Err(match last_error {
+                    Some(e) => e.context(format!(
+                        "no reachable address for {} within {:?}",
+                        endpoint.url, budget
+                    )),
+                    None => anyhow::anyhow!("no resolved address to dial for {}", endpoint.url),
+                });
+            };
+            connected
         };
 
         let tunnel = self
             .protocol
-            .upgrade_client(connected, endpoint.url)
-            .await?;
+            .upgrade_client(connected, endpoint.url.clone())
+            .await
+            .with_context(|| {
+                format!(
+                    "tunnel upgrade (TLS/WS handshake) failed for {}",
+                    endpoint.url
+                )
+            })?;
         Ok(apply_resolved_endpoint_info(
             tunnel,
             requested_url,
@@ -361,11 +414,47 @@ impl ManualConnectorOptions {
     }
 }
 
+/// Upper bound for the per-connector reconnect backoff.
+///
+/// A connector whose peer is behind a blackholed underlay used to be redialed
+/// every `reconnect_interval` (1s) forever, each attempt burning up to a full
+/// `connect_timeout` — a reconnect storm exactly while the network is down.
+/// The backoff slows the probe rate per connector and resets on the first
+/// success or when the connector is re-added.
+const MAX_MANUAL_RECONNECT_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Consecutive-failure gate for one connector URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReconnectBackoff {
+    consecutive_failures: u32,
+    next_attempt: std::time::Instant,
+}
+
+impl ReconnectBackoff {
+    fn after_failure(now: std::time::Instant, consecutive_failures: u32, base: Duration) -> Self {
+        // 1st failure → base, 2nd → 2×base, 3rd → 4×base … capped.
+        let exponent = consecutive_failures.saturating_sub(1).min(16);
+        let delay = base
+            .saturating_mul(1u32 << exponent)
+            .min(MAX_MANUAL_RECONNECT_BACKOFF);
+        Self {
+            consecutive_failures,
+            next_attempt: now + delay,
+        }
+    }
+
+    fn due(&self, now: std::time::Instant) -> bool {
+        now >= self.next_attempt
+    }
+}
+
 #[derive(Default)]
 struct ManualConnectorState {
     connectors: DashSet<Url>,
     reconnecting: DashSet<Url>,
     removed: DashSet<Url>,
+    /// Per-connector consecutive failure gate (see [`ReconnectBackoff`]).
+    reconnect_backoff: DashMap<Url, ReconnectBackoff>,
     state_lock: Mutex<()>,
 }
 
@@ -484,6 +573,7 @@ where
     pub fn add_connector(&self, url: Url) -> anyhow::Result<()> {
         validate_manual_url(&url)?;
         let _state_guard = lock(&self.data.state.state_lock);
+        self.data.state.reconnect_backoff.remove(&url);
         self.data.state.removed.remove(&url);
         if !self.data.state.reconnecting.contains(&url) {
             self.data.state.connectors.insert(url);
@@ -496,6 +586,7 @@ where
             crate::config::parse_protocol_preference(&self.data.options.default_protocol);
         let _state_guard = lock(&self.data.state.state_lock);
         if self.data.state.connectors.remove(url).is_some() {
+            self.data.state.reconnect_backoff.remove(url);
             tracing::warn!(%url, "manual connector removed");
             return true;
         }
@@ -505,16 +596,19 @@ where
             find_configured_connector_for_url(&self.data.state.connectors, url, &preference)
         {
             let _ = self.data.state.connectors.remove(&configured);
+            self.data.state.reconnect_backoff.remove(&configured);
             tracing::warn!(%url, %configured, "manual connector removed via active/candidate URL");
             return true;
         }
         if self.data.state.reconnecting.contains(url) {
             self.data.state.removed.insert(url.clone());
+            self.data.state.reconnect_backoff.remove(url);
             return true;
         }
         if let Some(configured) =
             find_configured_connector_for_url(&self.data.state.reconnecting, url, &preference)
         {
+            self.data.state.reconnect_backoff.remove(&configured);
             self.data.state.removed.insert(configured);
             return true;
         }
@@ -524,6 +618,7 @@ where
     pub fn clear_connectors(&self) {
         let _state_guard = lock(&self.data.state.state_lock);
         self.data.state.connectors.clear();
+        self.data.state.reconnect_backoff.clear();
         for url in self.data.state.reconnecting.iter() {
             self.data.state.removed.insert(url.key().clone());
         }
@@ -580,7 +675,30 @@ where
                         let reservation =
                             ReconnectReservation::new(data.state.clone(), url.clone());
                         reconnect_tasks.spawn(async move {
-                            let result = reconnect(task_data, url.clone()).await;
+                            let result = reconnect(task_data.clone(), url.clone()).await;
+                            // Record the outcome before releasing the reservation:
+                            // otherwise the next tick could already pick the URL
+                            // up again before the backoff entry exists.
+                            if result.is_ok() {
+                                task_data.state.reconnect_backoff.remove(&url);
+                            } else {
+                                let consecutive_failures = task_data
+                                    .state
+                                    .reconnect_backoff
+                                    .get(&url)
+                                    .map(|entry| entry.consecutive_failures)
+                                    .unwrap_or(0)
+                                    .saturating_add(1);
+                                let backoff = ReconnectBackoff::after_failure(
+                                    std::time::Instant::now(),
+                                    consecutive_failures,
+                                    task_data.options.reconnect_interval,
+                                );
+                                task_data
+                                    .state
+                                    .reconnect_backoff
+                                    .insert(url.clone(), backoff);
+                            }
                             drop(reservation);
                             (url, result)
                         });
@@ -597,9 +715,21 @@ where
                             if reconnect_result.is_ok() {
                                 tracing::info!(?url, ?reconnect_result, "manual reconnect task done");
                             } else {
+                                let next_retry_in_ms = data
+                                    .state
+                                    .reconnect_backoff
+                                    .get(&url)
+                                    .map(|entry| {
+                                        entry
+                                            .next_attempt
+                                            .saturating_duration_since(std::time::Instant::now())
+                                            .as_millis() as u64
+                                    })
+                                    .unwrap_or(0);
                                 tracing::warn!(
                                     ?url,
                                     ?reconnect_result,
+                                    next_retry_in_ms,
                                     "manual reconnect attempt failed"
                                 );
                             }
@@ -652,15 +782,28 @@ where
         return BTreeSet::new();
     };
     let preference = crate::config::parse_protocol_preference(&data.options.default_protocol);
+    let now = std::time::Instant::now();
     let dead_connectors = data
         .state
         .connectors
         .iter()
         .filter_map(|entry| {
             let url = entry.key();
-            active_client_url_for_connector(&peer_manager, url, &preference)
-                .is_none()
-                .then(|| url.clone())
+            if active_client_url_for_connector(&peer_manager, url, &preference).is_some() {
+                // Recovered: forget the failure streak so the next outage starts
+                // again at the base interval.
+                data.state.reconnect_backoff.remove(url);
+                return None;
+            }
+            // Backed off after consecutive failures? Leave it in `connectors`
+            // (status: Disconnected) until `next_attempt` is due.
+            let due = data
+                .state
+                .reconnect_backoff
+                .get(url)
+                .map(|backoff| backoff.due(now))
+                .unwrap_or(true);
+            due.then(|| url.clone())
         })
         .collect::<BTreeSet<_>>();
     for url in &dead_connectors {
@@ -1171,6 +1314,19 @@ where
     Ok(ret)
 }
 
+/// Order resolved dial addresses so every one is tried in a predictable order:
+/// IPv4 first, then IPv6, preserving resolver order within each family.
+///
+/// A dual-stack host frequently has A records that work and AAAA records that
+/// blackhole (no global IPv6 default, or a broken upstream). The old
+/// single-random-pick dial lost that coin flip and burned the whole budget on
+/// the unreachable family; [`ManualTunnelConnector::connect`] now walks this
+/// list with a per-address budget, so IPv4 is simply preferred first.
+fn order_dial_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let (v4, v6): (Vec<_>, Vec<_>) = addrs.into_iter().partition(SocketAddr::is_ipv4);
+    v4.into_iter().chain(v6).collect()
+}
+
 pub(crate) async fn resolve_url_addrs(
     url: &Url,
     default_port: u16,
@@ -1638,5 +1794,49 @@ mod tests {
         assert!(!state.connectors.contains(&url));
         assert!(!state.reconnecting.contains(&url));
         assert!(!state.removed.contains(&url));
+    }
+
+    #[test]
+    fn order_dial_addrs_prefers_ipv4_then_keeps_resolver_order() {
+        let addrs: Vec<SocketAddr> = vec![
+            "[2001:db8::1]:443".parse().unwrap(),
+            "203.0.113.2:443".parse().unwrap(),
+            "[2001:db8::2]:443".parse().unwrap(),
+            "198.51.100.1:443".parse().unwrap(),
+        ];
+        assert_eq!(
+            order_dial_addrs(addrs),
+            vec![
+                "203.0.113.2:443".parse::<SocketAddr>().unwrap(),
+                "198.51.100.1:443".parse::<SocketAddr>().unwrap(),
+                "[2001:db8::1]:443".parse::<SocketAddr>().unwrap(),
+                "[2001:db8::2]:443".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn reconnect_backoff_escalates_from_base_and_caps() {
+        let base = Duration::from_secs(1);
+        let now = std::time::Instant::now();
+
+        let first = ReconnectBackoff::after_failure(now, 1, base);
+        assert_eq!(first.consecutive_failures, 1);
+        assert_eq!(first.next_attempt - now, Duration::from_secs(1));
+        assert!(!first.due(now));
+        assert!(first.due(now + Duration::from_secs(1)));
+
+        let second = ReconnectBackoff::after_failure(now, 2, base);
+        assert_eq!(second.next_attempt - now, Duration::from_secs(2));
+
+        let fifth = ReconnectBackoff::after_failure(now, 5, base);
+        assert_eq!(fifth.next_attempt - now, Duration::from_secs(16));
+
+        // Capped: never further apart than MAX_MANUAL_RECONNECT_BACKOFF, even
+        // after the exponent clamp (u32::MAX must not shift-overflow).
+        for failures in [10u32, 40, u32::MAX] {
+            let capped = ReconnectBackoff::after_failure(now, failures, base);
+            assert_eq!(capped.next_attempt - now, MAX_MANUAL_RECONNECT_BACKOFF);
+        }
     }
 }

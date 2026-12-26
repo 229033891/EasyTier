@@ -216,9 +216,27 @@ async fn connect_config_server(
     connector: &dyn TunnelDialer,
     timeout: std::time::Duration,
 ) -> anyhow::Result<Box<dyn Tunnel>> {
-    time::timeout(timeout, connector.connect())
-        .await
-        .map_err(|_| anyhow::anyhow!("config-server connection timed out after {timeout:?}"))?
+    let started = time::Instant::now();
+    match time::timeout(timeout, connector.connect()).await {
+        Ok(Ok(tunnel)) => {
+            tracing::debug!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                remote_url = %connector.remote_url(),
+                "config-server dial completed"
+            );
+            Ok(tunnel)
+        }
+        Ok(Err(error)) => Err(error.context(format!(
+            "config-server dial to {} failed after {:?}",
+            connector.remote_url(),
+            started.elapsed()
+        ))),
+        Err(_) => Err(anyhow::anyhow!(
+            "config-server connection timed out after {timeout:?} (DNS resolve / TCP connect / \
+             TLS+WS upgrade did not complete within the budget; elapsed {:?})",
+            started.elapsed()
+        )),
+    }
 }
 
 /// Path prefix for config-server WebSocket on the API listener (`api-ws`).
@@ -1114,47 +1132,80 @@ async fn web_client_routine(
         // optional secure upgrade succeed. Do not report connected yet — otherwise
         // the UI flashes "已连接" before GetFeature or the secure handshake fails.
         config_server_status::record_tunnel_remote(connection.info().as_ref());
-        // Stable phase codes (not prose): GUI may i18n; raw string remains readable.
-        config_server_status::mark_connecting_detail("phase:negotiating_features");
         connected.store(false, Ordering::Release);
-        tracing::info!(?connection, "dialed config server; negotiating session");
-        let mut session = WebClientSession::new(connection, controller.clone());
-        let support_encryption = match time::timeout(FEATURE_TIMEOUT, session.get_feature()).await {
-            Ok(Ok(feature)) => feature.support_encryption,
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "GetFeature RPC failed; using legacy tunnel");
-                false
+        let secure_supported = web_security::web_secure_tunnel_supported();
+        // Secure mode is configured up-front (`--secure-mode`): negotiate
+        // encryption on this very tunnel. The legacy GetFeature probe consumed
+        // the first tunnel and forced a second dial (`secure_redial`), so one
+        // unreachable-server retry cycle burned two back-to-back 20s timeouts
+        // plus an extra connection. The probe is only needed when the caller
+        // did not ask for encryption and must discover server support.
+        let direct_secure = controller.config.secure_mode && secure_supported;
+        config_server_status::mark_connecting_detail(if direct_secure {
+            "phase:secure_handshake"
+        } else {
+            "phase:negotiating_features"
+        });
+        tracing::info!(
+            ?connection,
+            direct_secure,
+            "dialed config server; negotiating session"
+        );
+        // Holds the first tunnel only on the direct-secure path; `None` means
+        // the tunnel was consumed by the GetFeature probe. The probe session
+        // survives into the legacy path below when no secure upgrade follows.
+        let mut secure_ready_tunnel: Option<Box<dyn Tunnel>> = None;
+        let mut legacy_session: Option<WebClientSession> = None;
+        let mut support_encryption = direct_secure;
+        if direct_secure {
+            secure_ready_tunnel = Some(connection);
+        } else {
+            let session = WebClientSession::new(connection, controller.clone());
+            support_encryption = match time::timeout(FEATURE_TIMEOUT, session.get_feature()).await {
+                Ok(Ok(feature)) => feature.support_encryption,
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "GetFeature RPC failed; using legacy tunnel");
+                    false
+                }
+                Err(_) => {
+                    tracing::warn!("GetFeature RPC timed out; using legacy tunnel");
+                    false
+                }
+            };
+            if !(support_encryption && secure_supported) {
+                legacy_session = Some(session);
             }
-            Err(_) => {
-                tracing::warn!("GetFeature RPC timed out; using legacy tunnel");
-                false
-            }
-        };
+            // Otherwise `session` drops here, closing the probe tunnel before
+            // the secure path re-dials (or upgrades the held tunnel).
+        }
 
-        if support_encryption && web_security::web_secure_tunnel_supported() {
-            drop(session);
-            config_server_status::mark_connecting_detail("phase:secure_redial");
-            tracing::info!(
-                timeout_ms = SECURE_REDIAL_TIMEOUT.as_millis(),
-                "config-server secure upgrade: re-dialing underlay"
-            );
-            let connection =
-                match connect_config_server(connector.as_ref(), SECURE_REDIAL_TIMEOUT).await {
-                    Ok(connection) => connection,
-                    Err(error) => {
-                        connected.store(false, Ordering::Release);
-                        let message = format!("secure_redial_failed: {error}");
-                        config_server_status::mark_error(message.clone());
-                        tracing::warn!(
-                            %error,
-                            retry_in_ms = backoff.as_millis(),
-                            "failed to reconnect secure config-server tunnel"
-                        );
-                        time::sleep(backoff).await;
-                        backoff = next_backoff(backoff);
-                        continue;
+        if support_encryption && secure_supported {
+            let connection = match secure_ready_tunnel {
+                Some(connection) => connection,
+                None => {
+                    config_server_status::mark_connecting_detail("phase:secure_redial");
+                    tracing::info!(
+                        timeout_ms = SECURE_REDIAL_TIMEOUT.as_millis(),
+                        "config-server secure upgrade: re-dialing underlay"
+                    );
+                    match connect_config_server(connector.as_ref(), SECURE_REDIAL_TIMEOUT).await {
+                        Ok(connection) => connection,
+                        Err(error) => {
+                            connected.store(false, Ordering::Release);
+                            let message = format!("secure_redial_failed: {error}");
+                            config_server_status::mark_error(message.clone());
+                            tracing::warn!(
+                                %error,
+                                retry_in_ms = backoff.as_millis(),
+                                "failed to reconnect secure config-server tunnel"
+                            );
+                            time::sleep(backoff).await;
+                            backoff = next_backoff(backoff);
+                            continue;
+                        }
                     }
-                };
+                }
+            };
             config_server_status::record_tunnel_remote(connection.info().as_ref());
             config_server_status::mark_connecting_detail("phase:secure_handshake");
             tracing::info!("config-server secure upgrade: starting handshake");
@@ -1233,6 +1284,17 @@ async fn web_client_routine(
 
         // Invalidate prior-session W before advertising connected — otherwise
         // GetConfigServerStatus can prune GUI cache from a stale keep-set.
+        let mut session = match legacy_session {
+            Some(session) => session,
+            None => {
+                // Only reachable if negotiation changed shape without the
+                // secure path taking this iteration; retry instead of panicking.
+                tracing::error!("legacy config-server session missing after negotiation; retrying");
+                time::sleep(backoff).await;
+                backoff = next_backoff(backoff);
+                continue;
+            }
+        };
         controller.clear_web_owned_instance_ids();
         controller.clear_local_edit_locked();
         connected.store(true, Ordering::Release);
