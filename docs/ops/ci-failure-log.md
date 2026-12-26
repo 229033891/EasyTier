@@ -141,13 +141,13 @@ Agent / 人工均适用：**未完成 §1 不要提交**。
 | 仓库/分支 | `229033891/EasyTier` `dev`（本地 `cargo clippy -p easytier -- -D warnings`） |
 | 失败 job | 本地 clippy（CI Linux 尚未见红；本机 rustc 1.95.0） |
 | 根因一类 | clippy（存量代码，非本次 diff） |
-| 状态 | 未修复（存量；见 `easytier/src/service_manager/mod.rs:536`） |
+| 状态 | 已修复（`fix(win)` 提交，抽出 `stop_service_before_update`） |
 
 **摘要**：`WinServiceManager::update` 里 `(|| -> io::Result<()> { ... })()` 立即调用闭包被 `clippy::redundant_closure_call` 拦下（引入于 `9cd4fa71 fix(win): stop the service before rewriting SCM args`）。属平台条件编译（Windows only）代码，Linux CI 不编。
 
 **防再犯**：本地 Windows clippy 遇 `redundant_closure_call` 先确认是否在本次 diff 内；非本次改动不要顺手混进功能 PR，单独 `fix(win)` 提交。
 
-**修复说明**：待修（把立即调用闭包改成块表达式 `let stop_result = { ... };` 或抽 `fn`）。本次校验时对 `easytier` 包用 `-A clippy::redundant-closure-call` 放行后其余零告警。
+**修复说明**：把立即调用闭包改成块表达式 `let stop_result = { ... };` 或抽 `fn`（本次抽为 `stop_service_before_update`）；`cargo clippy -p easytier -- -D warnings` 通过。
 
 ### 2026-12-25 — ET Test：MagicDNS P0 后 fmt + clippy（matches! / unused import）
 
