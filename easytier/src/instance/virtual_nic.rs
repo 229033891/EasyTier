@@ -69,6 +69,34 @@ fn should_warn_third_party_eexist() -> bool {
         .is_ok()
 }
 
+/// Count the underlay-exclude `/32`s that must be installed before the TUN
+/// IPv4 `/0` is allowed in.
+///
+/// Only IPv4 excludes matter to the IPv4 `/0` gate: a missing IPv6 exclude
+/// cannot pull IPv4 traffic (config server, peer underlays, STUN) into the
+/// TUN. Counting every family here deadlocked `/0` forever on hosts that
+/// advertise an IPv6 underlay address but have no IPv6 physical default —
+/// `reconcile_underlay_exclude_routes` skips IPv6 `/32`s without an IPv6
+/// default, so they could never appear in `installed`.
+///
+/// When there is no IPv4 physical default at all, the reconcile pass skips
+/// every IPv4 exclude too (there is no gateway to pin the `/32` to), so there
+/// is nothing to wait for; returning 0 preserves the previous `/0` behavior
+/// instead of blocking full-tunnel setup indefinitely.
+fn missing_gating_underlay_excludes(
+    desired: &BTreeSet<IpAddr>,
+    installed: &BTreeSet<IpAddr>,
+    ipv4_default_present: bool,
+) -> usize {
+    if !ipv4_default_present {
+        return 0;
+    }
+    desired
+        .iter()
+        .filter(|ip| ip.is_ipv4() && !installed.contains(*ip))
+        .count()
+}
+
 pin_project! {
     pub struct TunStream {
         #[pin]
@@ -1294,6 +1322,33 @@ impl NicCtx {
                 ipv6_physical_default,
             )
             .await;
+            // Fail-closed: never install a TUN `/0` while any underlay-exclude
+            // `/32` is still missing. With `/0` present and an exclude absent,
+            // the traffic those excludes protect (peer tunnels, the config
+            // server, STUN servers) is pulled into the TUN and black-holed —
+            // the whole control plane dies and nothing self-heals. Holding
+            // `/0` back keeps the underlay reachable; `/0` stays out of
+            // `installed`, so the 1s retry (and `excludes_changed`) keeps
+            // retrying both. Removals are never deferred: dropping a `/0` only
+            // helps.
+            let missing_excludes = missing_gating_underlay_excludes(
+                &exclude_desired,
+                exclude_installed,
+                ipv4_physical_default.is_some(),
+            );
+            let added = if missing_excludes == 0 {
+                added
+            } else {
+                tracing::debug!(
+                    ifname,
+                    missing_excludes,
+                    "underlay excludes incomplete; deferring TUN default route install"
+                );
+                added
+                    .into_iter()
+                    .filter(|cidr| cidr.network_length() != 0)
+                    .collect()
+            };
             Self::apply_route_changes(
                 ifcfg,
                 ifname,
@@ -2352,9 +2407,42 @@ impl NicCtx {
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::BTreeSet, net::IpAddr};
+
     use crate::common::{error::Error, global_ctx::tests::get_mock_global_ctx};
 
-    use super::VirtualNic;
+    use super::{VirtualNic, missing_gating_underlay_excludes};
+
+    fn ips(list: &[&str]) -> BTreeSet<IpAddr> {
+        list.iter().map(|s| s.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn missing_gating_underlay_excludes_ignores_ipv6_and_requires_ipv4() {
+        let desired = ips(&["1.1.1.1", "2.2.2.2", "2606:4700::1111"]);
+        let installed = ips(&["1.1.1.1", "2606:4700::1111"]);
+
+        // 2.2.2.2 is still missing → one blocking IPv4 exclude.
+        assert_eq!(
+            missing_gating_underlay_excludes(&desired, &installed, true),
+            1
+        );
+
+        // The IPv6 address is irrelevant to the IPv4 `/0` gate: even with no
+        // IPv6 exclude installed, the IPv4 excludes alone decide readiness.
+        let installed_v4 = ips(&["1.1.1.1", "2.2.2.2"]);
+        assert_eq!(
+            missing_gating_underlay_excludes(&desired, &installed_v4, true),
+            0
+        );
+
+        // No physical IPv4 default → reconcile installs no excludes; do not
+        // block the TUN `/0` forever waiting for them.
+        assert_eq!(
+            missing_gating_underlay_excludes(&desired, &installed, false),
+            0
+        );
+    }
 
     async fn run_test_helper() -> Result<VirtualNic, Error> {
         let mut dev = VirtualNic::new(get_mock_global_ctx());

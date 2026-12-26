@@ -43,6 +43,33 @@ const WAIT_INTERFACE_SHOW_TIMEOUT: std::time::Duration = std::time::Duration::fr
 // the same fact and made one transient look like two failures. Callers retry,
 // so WARN is the honest level.
 
+/// `ConvertInterfaceIndexToLuid` codes that mean the interface behind that
+/// index is gone: `ERROR_FILE_NOT_FOUND` (2), `ERROR_DEV_NOT_EXIST` (55),
+/// `ERROR_NOT_FOUND` (1168). Typical on a hot-unplugged / recreated adapter
+/// (USB NIC, dock, VPN / WinTun adapter) or an `ifindex` that was reused.
+fn is_missing_interface_error(error: WIN32_ERROR) -> bool {
+    matches!(error.0, 2 | 55 | 1168)
+}
+
+/// Resolve the interface LUID needed to delete a host route.
+///
+/// `Ok(None)` means the interface no longer exists: the kernel drops every
+/// route owned by a removed interface together with it, so the route is
+/// already gone. Callers must treat that as "removed" — retrying the delete
+/// with the dead index forever is what kept `installed` non-empty and pinned
+/// the underlay-exclude next hop to an interface that no longer exists.
+fn interface_luid_for_route_removal(
+    via: &super::PhysicalDefaultRoute,
+) -> Result<Option<InterfaceLuid>, Error> {
+    match InterfaceLuid::luid_from_index(via.ifindex) {
+        Ok(luid) => Ok(Some(luid)),
+        Err(e) if is_missing_interface_error(e) => Ok(None),
+        Err(e) => {
+            Err(anyhow::anyhow!("Failed to get interface luid: {}", format_win_error(e)).into())
+        }
+    }
+}
+
 fn format_win_error(error: WIN32_ERROR) -> String {
     let code = error.0;
     // use FormatMessageW to get the error message
@@ -426,9 +453,10 @@ impl IfConfiguerTrait for WindowsIfConfiger {
         dest: Ipv4Addr,
         via: &super::PhysicalDefaultRoute,
     ) -> Result<(), Error> {
-        let luid = InterfaceLuid::luid_from_index(via.ifindex).map_err(|e| {
-            anyhow::anyhow!("Failed to get interface luid: {}", format_win_error(e))
-        })?;
+        let Some(luid) = interface_luid_for_route_removal(via)? else {
+            // Interface gone → its routes went with it.
+            return Ok(());
+        };
         let next_hop = match via.gateway {
             Some(IpAddr::V4(ip)) => ip,
             _ => Ipv4Addr::UNSPECIFIED,
@@ -468,9 +496,10 @@ impl IfConfiguerTrait for WindowsIfConfiger {
         dest: Ipv6Addr,
         via: &super::PhysicalDefaultRoute,
     ) -> Result<(), Error> {
-        let luid = InterfaceLuid::luid_from_index(via.ifindex).map_err(|e| {
-            anyhow::anyhow!("Failed to get interface luid: {}", format_win_error(e))
-        })?;
+        let Some(luid) = interface_luid_for_route_removal(via)? else {
+            // Interface gone → its routes went with it.
+            return Ok(());
+        };
         let next_hop = match via.gateway {
             Some(IpAddr::V6(ip)) => ip,
             _ => Ipv6Addr::UNSPECIFIED,
