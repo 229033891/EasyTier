@@ -1,6 +1,6 @@
 [package]
 name = "tauri-plugin-vpnservice"
-version = "2.7.15"
+version = "2.7.16"
 description = "Tauri plugin exposing the Android VPN service dialog to the EasyTier GUI"
 edition.workspace = true
 rust-version.workspace = true

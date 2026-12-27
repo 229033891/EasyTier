@@ -1,6 +1,6 @@
 {
   "name": "tauri-plugin-vpnservice-api",
-  "version": "2.7.13",
+  "version": "2.7.16",
   "description": "Tauri plugin exposing the Android VPN service dialog to the EasyTier GUI",
   "type": "module",
   "types": "./dist-js/index.d.ts",

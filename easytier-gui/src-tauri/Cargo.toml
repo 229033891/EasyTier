@@ -1,6 +1,6 @@
 [package]
 name = "easytier-gui"
-version = "2.7.15"
+version = "2.7.16"
 description = "EasyTier GUI"
 authors = ["you"]
 edition.workspace = true

@@ -30,7 +30,7 @@
   },
   "productName": "ET",
   "mainBinaryName": "ET",
-  "version": "2.7.15",
+  "version": "2.7.16",
   "identifier": "com.kkrainbow.easytier",
   "plugins": {
     "shell": {
