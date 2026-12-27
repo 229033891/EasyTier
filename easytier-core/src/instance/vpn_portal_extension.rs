@@ -1,6 +1,9 @@
+#[cfg(feature = "web-client")]
+use crate::config::runtime::CoreInstanceRuntimeConfig;
+#[cfg(feature = "web-client")]
+use crate::gateway::vpn_portal::PortalClientConfig;
 use crate::{
-    config::runtime::CoreInstanceRuntimeConfig,
-    gateway::vpn_portal::{PortalClientConfig, PortalInfoSnapshot},
+    gateway::vpn_portal::PortalInfoSnapshot,
     instance::{CoreInstance, CoreInstanceHost},
 };
 
@@ -18,7 +21,11 @@ where
     /// The caller supplies the runtime snapshot the new set is validated
     /// against, so a combined configuration patch is judged by its final
     /// state rather than the currently running one.
-    #[cfg(feature = "vpn-portal")]
+    ///
+    /// Only the management / web-client config-patch path calls this; gate on
+    /// `web-client` so `vpn-portal` alone (cargo-hack) does not leave a
+    /// dead_code method.
+    #[cfg(feature = "web-client")]
     pub(crate) async fn update_vpn_portal_clients(
         &self,
         clients: Vec<PortalClientConfig>,

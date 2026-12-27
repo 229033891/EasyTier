@@ -3,22 +3,24 @@
     allow(dead_code)
 )]
 
+#[cfg(feature = "public-ipv6-provider")]
+use std::collections::BTreeSet;
 use std::{
-    collections::BTreeSet,
     ffi::CString,
     fmt::Debug,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     os::fd::AsRawFd,
 };
 
+#[cfg(feature = "public-ipv6-provider")]
+use super::netlink_wire::{NeighborMessage, RTM_DELNEIGH, RTM_GETNEIGH, RTM_NEWNEIGH};
 use super::{
     Error, IfConfiguerTrait,
     netlink_wire::{
         AddressMessage, MessageBuilder, MessageIter, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP,
-        NLM_F_DUMP_INTR, NLM_F_EXCL, NLM_F_REQUEST, NLMSG_DONE, NLMSG_ERROR, NeighborMessage,
-        NetlinkDecode, NetlinkEncode, RTM_DELADDR, RTM_DELNEIGH, RTM_DELROUTE, RTM_GETNEIGH,
-        RTM_GETROUTE, RTM_NEWADDR, RTM_NEWNEIGH, RTM_NEWROUTE, RouteMessage, RouteMessageBuilder,
-        RouteType, netlink_error_code,
+        NLM_F_DUMP_INTR, NLM_F_EXCL, NLM_F_REQUEST, NLMSG_DONE, NLMSG_ERROR, NetlinkDecode,
+        NetlinkEncode, RTM_DELADDR, RTM_DELROUTE, RTM_GETROUTE, RTM_NEWADDR, RTM_NEWROUTE,
+        RouteMessage, RouteMessageBuilder, RouteType, netlink_error_code,
     },
 };
 use crate::common::network::ip_mask_to_prefix;
@@ -291,10 +293,12 @@ impl NetlinkIfConfiger {
         Self::list_route_messages(libc::AF_INET as u8)
     }
 
+    #[cfg(any(feature = "public-ipv6-provider", test))]
     pub(crate) fn list_ipv6_route_messages() -> Result<Vec<RouteMessage>, Error> {
         Self::list_route_messages(libc::AF_INET6 as u8)
     }
 
+    #[cfg(feature = "public-ipv6-provider")]
     fn ipv6_ndp_proxy_message(name: &str, address: Ipv6Addr) -> Result<NeighborMessage, Error> {
         Ok(NeighborMessage::proxy(
             Self::get_interface_index(name)?,
@@ -302,6 +306,7 @@ impl NetlinkIfConfiger {
         ))
     }
 
+    #[cfg(feature = "public-ipv6-provider")]
     pub(crate) fn add_ipv6_ndp_proxy(name: &str, address: Ipv6Addr) -> Result<(), Error> {
         let message = Self::ipv6_ndp_proxy_message(name, address)?;
         let request = message_request(
@@ -312,18 +317,21 @@ impl NetlinkIfConfiger {
         send_netlink_req_and_wait_ack(request)
     }
 
+    #[cfg(feature = "public-ipv6-provider")]
     pub(crate) fn remove_ipv6_ndp_proxy(name: &str, address: Ipv6Addr) -> Result<(), Error> {
         let message = Self::ipv6_ndp_proxy_message(name, address)?;
         let request = message_request(RTM_DELNEIGH, NLM_F_ACK | NLM_F_REQUEST, &message)?;
         send_netlink_req_and_wait_ack(request)
     }
 
+    #[cfg(feature = "public-ipv6-provider")]
     fn list_neighbour_messages(address_family: u8) -> Result<Vec<NeighborMessage>, Error> {
         let mut builder = MessageBuilder::new(RTM_GETNEIGH, NLM_F_REQUEST | NLM_F_DUMP);
         builder.append_bytes(&NeighborMessage::proxy_dump_header(address_family));
         receive_netlink_dump(builder)
     }
 
+    #[cfg(feature = "public-ipv6-provider")]
     pub(crate) fn list_ipv6_ndp_proxy(name: &str) -> Result<BTreeSet<Ipv6Addr>, Error> {
         let ifindex = Self::get_interface_index(name)?;
         Ok(Self::list_neighbour_messages(libc::AF_INET6 as u8)?

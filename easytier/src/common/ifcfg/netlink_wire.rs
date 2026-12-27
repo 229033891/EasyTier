@@ -21,8 +21,11 @@ pub(crate) const RTM_DELADDR: u16 = 21;
 pub(crate) const RTM_NEWROUTE: u16 = 24;
 pub(crate) const RTM_DELROUTE: u16 = 25;
 pub(crate) const RTM_GETROUTE: u16 = 26;
+#[cfg(feature = "public-ipv6-provider")]
 pub(crate) const RTM_NEWNEIGH: u16 = 28;
+#[cfg(feature = "public-ipv6-provider")]
 pub(crate) const RTM_DELNEIGH: u16 = 29;
+#[cfg(feature = "public-ipv6-provider")]
 pub(crate) const RTM_GETNEIGH: u16 = 30;
 
 const NLMSG_HEADER_LEN: usize = 16;
@@ -40,8 +43,11 @@ const RTA_OIF: u16 = 4;
 const RTA_PRIORITY: u16 = 6;
 const RTA_TABLE: u16 = 15;
 
+#[cfg(feature = "public-ipv6-provider")]
 const NDA_DST: u16 = 1;
+#[cfg(feature = "public-ipv6-provider")]
 const NTF_PROXY: u8 = 0x08;
+#[cfg(feature = "public-ipv6-provider")]
 const NUD_PERMANENT: u16 = 0x80;
 
 fn align4(len: usize) -> Option<usize> {
@@ -555,6 +561,7 @@ impl RouteMessageBuilder {
     }
 }
 
+#[cfg(feature = "public-ipv6-provider")]
 #[derive(Clone, Debug)]
 pub(crate) struct NeighborMessage {
     family: u8,
@@ -566,6 +573,7 @@ pub(crate) struct NeighborMessage {
     destination: Option<IpAddr>,
 }
 
+#[cfg(feature = "public-ipv6-provider")]
 impl NeighborMessage {
     pub(crate) fn proxy(ifindex: u32, address: Ipv6Addr) -> Self {
         Self {
@@ -600,6 +608,7 @@ impl NeighborMessage {
     }
 }
 
+#[cfg(feature = "public-ipv6-provider")]
 impl NetlinkDecode for NeighborMessage {
     const MESSAGE_TYPE: u16 = RTM_NEWNEIGH;
 
@@ -625,6 +634,7 @@ impl NetlinkDecode for NeighborMessage {
     }
 }
 
+#[cfg(feature = "public-ipv6-provider")]
 impl NetlinkEncode for NeighborMessage {
     fn write_to(&self, bytes: &mut Vec<u8>) -> io::Result<()> {
         bytes.extend_from_slice(&[self.family, 0, 0, 0]);
@@ -697,6 +707,7 @@ mod tests {
         assert_eq!(message.source(), Some(&"2001:db8:1::".parse().unwrap()));
     }
 
+    #[cfg(feature = "public-ipv6-provider")]
     #[test]
     fn neighbor_proxy_round_trip() {
         let message = NeighborMessage::proxy(9, "2001:db8::1".parse().unwrap());

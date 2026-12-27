@@ -43,7 +43,7 @@ use tokio::{
     task::JoinSet,
 };
 use tokio_util::bytes::Bytes;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "proxy-packet"))]
 use tokio_util::task::AbortOnDropHandle;
 use tun::{AbstractDevice, AsyncDevice, Configuration, Layer};
 

@@ -159,6 +159,7 @@ impl CoreEventSink for GlobalCtx {
 
 #[cfg(feature = "wrapped-transport")]
 fn runtime_wrapped_transport_engines(
+    #[cfg_attr(not(any(feature = "kcp", feature = "quic")), allow(unused_variables))]
     config: &easytier_core::instance::CoreInstanceHostConfig,
 ) -> WrappedTransportEngines {
     #[cfg(feature = "kcp")]

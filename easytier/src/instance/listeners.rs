@@ -1,5 +1,7 @@
+#[cfg(any(unix, feature = "faketcp"))]
 use std::fmt::Debug;
 
+#[cfg(any(unix, feature = "faketcp"))]
 use async_trait::async_trait;
 use easytier_core::listener::{
     ExternalListenerFactory, ExternalListenerRequest, transport::AcceptedTransport,

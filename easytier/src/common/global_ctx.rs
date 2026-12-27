@@ -249,6 +249,7 @@ impl GlobalCtx {
 
     #[cfg(any(feature = "tun", test))]
     pub(crate) fn set_tun_device_ready(&self, name: String) {
+        #[cfg(feature = "dns-resolver")]
         let previous = self.tun_device_name.lock().unwrap().clone();
         self.set_tun_device_name(Some(name.clone()));
         #[cfg(feature = "dns-resolver")]

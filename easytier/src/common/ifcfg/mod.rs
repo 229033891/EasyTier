@@ -60,9 +60,13 @@ pub(crate) fn implicit_route_metric(cidr_prefix: u8, specific: u32, default_rout
 
 /// Public IPv6 provider default (`::/0`) metric. Must be higher than
 /// [`EXIT_IPV6_DEFAULT_METRIC`] so an exit-node default wins while both exist.
+///
+/// Only consumed by the TUN data-plane reconcile path.
+#[cfg(any(feature = "tun", test))]
 pub(crate) const PUBLIC_IPV6_DEFAULT_METRIC: i32 = 5;
 /// Exit-node IPv6 default (`::/0`) metric. Kept distinct from
 /// [`PUBLIC_IPV6_DEFAULT_METRIC`] so netlink deletes can target one writer.
+#[cfg(any(feature = "tun", test))]
 pub(crate) const EXIT_IPV6_DEFAULT_METRIC: i32 = 1;
 
 /// Physical (non-TUN) default route used to pin underlay host routes so peer
@@ -76,6 +80,7 @@ pub struct PhysicalDefaultRoute {
 
 /// Treat "already present" as success for **add** ops so reconcile can stop retrying.
 /// Does **not** treat NotFound / missing-interface as success (that would fake an install).
+#[cfg(any(feature = "tun", test))]
 pub(crate) fn route_add_already_satisfied(err: &Error) -> bool {
     match err {
         Error::NotFound => false,
@@ -92,6 +97,7 @@ pub(crate) fn route_add_already_satisfied(err: &Error) -> bool {
 }
 
 /// Treat "already gone" as success for **remove** ops so reconcile can stop retrying.
+#[cfg(any(feature = "tun", test))]
 pub(crate) fn route_remove_already_satisfied(err: &Error) -> bool {
     match err {
         Error::NotFound => true,
@@ -107,6 +113,7 @@ pub(crate) fn route_remove_already_satisfied(err: &Error) -> bool {
     }
 }
 
+#[cfg(any(feature = "tun", test))]
 fn io_error_already_exists(err: &std::io::Error) -> bool {
     if matches!(err.kind(), std::io::ErrorKind::AlreadyExists) {
         return true;
@@ -120,6 +127,7 @@ fn io_error_already_exists(err: &std::io::Error) -> bool {
     }
 }
 
+#[cfg(any(feature = "tun", test))]
 fn io_error_already_gone(err: &std::io::Error) -> bool {
     if matches!(err.kind(), std::io::ErrorKind::NotFound) {
         return true;
@@ -133,6 +141,7 @@ fn io_error_already_gone(err: &std::io::Error) -> bool {
     }
 }
 
+#[cfg(any(feature = "tun", test))]
 fn error_text_already_exists(text: &str) -> bool {
     // Match localized Win32 text (e.g. Chinese "对象已存在") before ascii lowercasing.
     if text.contains("对象已存在") {
@@ -146,6 +155,7 @@ fn error_text_already_exists(text: &str) -> bool {
         || text.contains("object already exists")
 }
 
+#[cfg(any(feature = "tun", test))]
 fn error_text_already_gone(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
     text.contains("(code: 1168)")
@@ -417,27 +427,47 @@ pub(crate) use netlink_wire::RouteMessage;
 ))]
 pub(crate) use netlink_wire::RouteType;
 
-#[cfg(all(target_os = "linux", feature = "linux-netlink"))]
+#[cfg(all(
+    target_os = "linux",
+    feature = "linux-netlink",
+    feature = "public-ipv6-provider"
+))]
 pub(crate) fn list_ipv6_route_messages() -> Result<Vec<RouteMessage>, Error> {
     netlink::NetlinkIfConfiger::list_ipv6_route_messages()
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-netlink"))]
+#[cfg(all(
+    target_os = "linux",
+    feature = "linux-netlink",
+    feature = "public-ipv6-provider"
+))]
 pub(crate) fn get_interface_index(name: &str) -> Result<u32, Error> {
     netlink::NetlinkIfConfiger::get_interface_index(name)
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-netlink"))]
+#[cfg(all(
+    target_os = "linux",
+    feature = "linux-netlink",
+    feature = "public-ipv6-provider"
+))]
 pub(crate) fn add_ipv6_ndp_proxy(name: &str, address: Ipv6Addr) -> Result<(), Error> {
     netlink::NetlinkIfConfiger::add_ipv6_ndp_proxy(name, address)
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-netlink"))]
+#[cfg(all(
+    target_os = "linux",
+    feature = "linux-netlink",
+    feature = "public-ipv6-provider"
+))]
 pub(crate) fn remove_ipv6_ndp_proxy(name: &str, address: Ipv6Addr) -> Result<(), Error> {
     netlink::NetlinkIfConfiger::remove_ipv6_ndp_proxy(name, address)
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-netlink"))]
+#[cfg(all(
+    target_os = "linux",
+    feature = "linux-netlink",
+    feature = "public-ipv6-provider"
+))]
 pub(crate) fn list_ipv6_ndp_proxy(
     name: &str,
 ) -> Result<std::collections::BTreeSet<Ipv6Addr>, Error> {
