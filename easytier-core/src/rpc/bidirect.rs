@@ -18,6 +18,12 @@ use crate::{
 
 use super::{client::Client, server::Server, service_registry::ServiceRegistry};
 
+/// How often the RPC write task flushes its tunnel sink even when no packet
+/// is flowing. Transports whose keepalive frames are emitted from
+/// `poll_flush` (e.g. WebSocket Ping) would otherwise stay silent on an idle
+/// connection, which reverse proxies and NAT gateways drop.
+const IDLE_SINK_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub struct BidirectRpcManager {
     rpc_client: Client,
     rpc_server: Server,
@@ -129,22 +135,50 @@ impl BidirectRpcManager {
         let e_clone = self.error.clone();
         let r_clone = self.running.clone();
         tasks.spawn(async move {
+            // Periodic sink flush so transports that lazily send keepalive
+            // frames from `poll_flush` (WebSocket Ping) still get flushed on
+            // an idle tunnel where no RPC packet drives the sink.
+            let mut flush_tick = tokio::time::interval(IDLE_SINK_FLUSH_INTERVAL);
+            flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut server_done = false;
+            let mut client_done = false;
             loop {
+                if server_done && client_done {
+                    // Both local RPC streams ended: this is our own teardown
+                    // (session stopped / manager dropped), not a peer fault.
+                    tracing::debug!("rpc transport read aborted, exiting");
+                    r_clone.store(false, Ordering::Relaxed);
+                    break;
+                }
                 let packet = tokio::select! {
-                    Some(Ok(packet)) = server_rx.next() => {
-                        tracing::trace!(?packet, "recv rpc packet from server");
-                        packet
-                    }
-                    Some(Ok(packet)) = client_rx.next() => {
-                        tracing::trace!(?packet, "recv rpc packet from client");
-                        packet
-                    }
-                    else => {
-                        // Both local RPC streams ended: this is our own teardown
-                        // (session stopped / manager dropped), not a peer fault.
-                        tracing::debug!("rpc transport read aborted, exiting");
-                        r_clone.store(false, Ordering::Relaxed);
-                        break;
+                    item = server_rx.next(), if !server_done => match item {
+                        Some(Ok(packet)) => {
+                            tracing::trace!(?packet, "recv rpc packet from server");
+                            packet
+                        }
+                        _ => {
+                            server_done = true;
+                            continue;
+                        }
+                    },
+                    item = client_rx.next(), if !client_done => match item {
+                        Some(Ok(packet)) => {
+                            tracing::trace!(?packet, "recv rpc packet from client");
+                            packet
+                        }
+                        _ => {
+                            client_done = true;
+                            continue;
+                        }
+                    },
+                    _ = flush_tick.tick() => {
+                        if let Err(e) = inner_tx.flush().await {
+                            tracing::error!(error = ?e, "flush to peer failed");
+                            e_clone.lock().unwrap().replace(Error::from(e));
+                            r_clone.store(false, Ordering::Relaxed);
+                            break;
+                        }
+                        continue;
                     }
                 };
 

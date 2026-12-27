@@ -27,6 +27,15 @@ use zerocopy::IntoBytes as _;
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const SERVER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Interval between WebSocket keepalive pings sent on an idle tunnel.
+///
+/// Middleboxes (CLB / NAT / reverse proxies) drop long-lived WebSocket
+/// connections that stay silent for too long. The tunnel is idle whenever no
+/// RPC or instance traffic flows, so an application-level ping keeps the
+/// connection demonstrably alive; peers answer Ping with Pong in the
+/// WebSocket stack without waking the tunnel reader.
+const WS_KEEPALIVE_PING_INTERVAL: Duration = Duration::from_secs(25);
+
 static TRUSTED_PROXIES: LazyLock<Vec<IpCidr>> = LazyLock::new(|| {
     [
         "127.0.0.0/8",
@@ -63,11 +72,59 @@ fn is_wss(url: &url::Url) -> Result<bool, TunnelError> {
 
 struct WebSocketPacketSink<S> {
     inner: S,
+    /// Fires when the next keepalive ping is due. `None` keeps the sink
+    /// unit-testable without a tokio timer; real tunnels always install one.
+    keepalive: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl<S> WebSocketPacketSink<S> {
     fn new(inner: S) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            keepalive: None,
+        }
+    }
+
+    fn with_keepalive(inner: S, interval: Duration) -> Self {
+        Self {
+            inner,
+            keepalive: Some(Box::pin(tokio::time::sleep(interval))),
+        }
+    }
+
+    /// Flush queued frames, and when the keepalive deadline has passed queue
+    /// and flush a Ping frame. Returns `Ready` once everything is flushed.
+    fn poll_flush_inner<E>(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), TunnelError>>
+    where
+        S: Sink<Message, Error = E> + Unpin,
+        E: std::fmt::Display,
+    {
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(websocket_error(error))),
+            Poll::Pending => return Poll::Pending,
+        }
+
+        let keepalive_due = self
+            .keepalive
+            .as_mut()
+            .is_some_and(|sleep| sleep.as_mut().poll(cx).is_ready());
+        if keepalive_due {
+            let mut inner = Pin::new(&mut self.inner);
+            if let Err(error) = inner.start_send(Message::ping(&b"keepalive"[..])) {
+                return Poll::Ready(Err(websocket_error(error)));
+            }
+            if let Err(error) = inner.poll_flush(cx) {
+                return Poll::Ready(Err(websocket_error(error)));
+            }
+            if let Some(sleep) = self.keepalive.as_mut() {
+                tokio::time::Sleep::reset(
+                    sleep.as_mut(),
+                    tokio::time::Instant::now() + WS_KEEPALIVE_PING_INTERVAL,
+                );
+            }
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -90,10 +147,8 @@ where
             .map_err(websocket_error)
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Pin::new(&mut self.inner)
-            .poll_flush(cx)
-            .map(|result| result.map_err(websocket_error))
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.get_mut().poll_flush_inner::<E>(cx)
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -248,7 +303,7 @@ where
     let info = ws_tunnel_info(&local_url, remote_url);
     Ok(Box::new(TunnelWrapper::new(
         read.filter_map(map_from_ws_message),
-        WebSocketPacketSink::new(write),
+        WebSocketPacketSink::with_keepalive(write, WS_KEEPALIVE_PING_INTERVAL),
         Some(info),
     )))
 }
@@ -424,7 +479,7 @@ where
     let (write, read) = client.split();
     Ok(Box::new(TunnelWrapper::new(
         read.filter_map(map_from_ws_message),
-        WebSocketPacketSink::new(write),
+        WebSocketPacketSink::with_keepalive(write, WS_KEEPALIVE_PING_INTERVAL),
         Some(info),
     )))
 }
@@ -478,6 +533,69 @@ pub mod tests {
                 "close failed",
             )))
         }
+    }
+
+    /// Records every frame the sink hands to the underlying WebSocket sink.
+    struct RecordingWebSocketSink {
+        sent: Vec<Message>,
+    }
+
+    impl Sink<Message> for RecordingWebSocketSink {
+        type Error = io::Error;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            self.sent.push(item);
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn packet_sink_sends_keepalive_ping_only_when_due() {
+        let mut sink = WebSocketPacketSink::with_keepalive(
+            RecordingWebSocketSink { sent: Vec::new() },
+            Duration::from_millis(10),
+        );
+
+        // Not due yet: flush must not emit a ping.
+        futures::future::poll_fn(|cx| Pin::new(&mut sink).poll_flush(cx))
+            .await
+            .expect("flush before deadline");
+        assert!(sink.inner.sent.is_empty(), "no ping before the deadline");
+
+        // Wait past the deadline: flush now emits exactly one Ping frame.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        futures::future::poll_fn(|cx| Pin::new(&mut sink).poll_flush(cx))
+            .await
+            .expect("flush after deadline");
+        assert_eq!(sink.inner.sent.len(), 1);
+        assert!(sink.inner.sent[0].is_ping());
+
+        // The timer resets: an immediate second flush must not emit another ping.
+        futures::future::poll_fn(|cx| Pin::new(&mut sink).poll_flush(cx))
+            .await
+            .expect("flush right after ping");
+        assert_eq!(sink.inner.sent.len(), 1);
     }
 
     #[tokio::test]
