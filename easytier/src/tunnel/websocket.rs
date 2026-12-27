@@ -32,8 +32,9 @@ pub(crate) const SERVER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Middleboxes (CLB / NAT / reverse proxies) drop long-lived WebSocket
 /// connections that stay silent for too long. The tunnel is idle whenever no
 /// RPC or instance traffic flows, so an application-level ping keeps the
-/// connection demonstrably alive; peers answer Ping with Pong in the
-/// WebSocket stack without waking the tunnel reader.
+/// connection demonstrably alive. Peers auto-answer Ping with Pong in the
+/// WebSocket stack; control frames are still surfaced on the reader and must
+/// be filtered (see [`map_from_ws_message`]).
 const WS_KEEPALIVE_PING_INTERVAL: Duration = Duration::from_secs(25);
 
 static TRUSTED_PROXIES: LazyLock<Vec<IpCidr>> = LazyLock::new(|| {
@@ -75,13 +76,20 @@ struct WebSocketPacketSink<S> {
     /// Fires when the next keepalive ping is due. `None` keeps the sink
     /// unit-testable without a tokio timer; real tunnels always install one.
     keepalive: Option<Pin<Box<tokio::time::Sleep>>>,
+    keepalive_interval: Duration,
+    /// `start_send(Ping)` succeeded but the subsequent `poll_flush` is still
+    /// pending. Prevents queueing a second Ping while the Sleep stays Ready.
+    ping_inflight: bool,
 }
 
 impl<S> WebSocketPacketSink<S> {
+    #[cfg(test)]
     fn new(inner: S) -> Self {
         Self {
             inner,
             keepalive: None,
+            keepalive_interval: WS_KEEPALIVE_PING_INTERVAL,
+            ping_inflight: false,
         }
     }
 
@@ -89,11 +97,25 @@ impl<S> WebSocketPacketSink<S> {
         Self {
             inner,
             keepalive: Some(Box::pin(tokio::time::sleep(interval))),
+            keepalive_interval: interval,
+            ping_inflight: false,
+        }
+    }
+
+    fn reset_keepalive(&mut self) {
+        if let Some(sleep) = self.keepalive.as_mut() {
+            tokio::time::Sleep::reset(
+                sleep.as_mut(),
+                tokio::time::Instant::now() + self.keepalive_interval,
+            );
         }
     }
 
     /// Flush queued frames, and when the keepalive deadline has passed queue
     /// and flush a Ping frame. Returns `Ready` once everything is flushed.
+    ///
+    /// On `Pending` the keepalive timer is left Ready so the next flush
+    /// retries; the timer is only reset after a Ping has been fully flushed.
     fn poll_flush_inner<E>(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), TunnelError>>
     where
         S: Sink<Message, Error = E> + Unpin,
@@ -105,26 +127,46 @@ impl<S> WebSocketPacketSink<S> {
             Poll::Pending => return Poll::Pending,
         }
 
+        if self.ping_inflight {
+            // Previous start_send(Ping) already queued; finish flushing it.
+            self.ping_inflight = false;
+            self.reset_keepalive();
+            return Poll::Ready(Ok(()));
+        }
+
         let keepalive_due = self
             .keepalive
             .as_mut()
             .is_some_and(|sleep| sleep.as_mut().poll(cx).is_ready());
-        if keepalive_due {
-            let mut inner = Pin::new(&mut self.inner);
-            if let Err(error) = inner.start_send(Message::ping(&b"keepalive"[..])) {
-                return Poll::Ready(Err(websocket_error(error)));
-            }
-            if let Err(error) = inner.poll_flush(cx) {
-                return Poll::Ready(Err(websocket_error(error)));
-            }
-            if let Some(sleep) = self.keepalive.as_mut() {
-                tokio::time::Sleep::reset(
-                    sleep.as_mut(),
-                    tokio::time::Instant::now() + WS_KEEPALIVE_PING_INTERVAL,
-                );
-            }
+        if !keepalive_due {
+            return Poll::Ready(Ok(()));
         }
-        Poll::Ready(Ok(()))
+
+        match Pin::new(&mut self.inner).poll_ready(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(websocket_error(error))),
+            // Leave Sleep Ready so the next idle flush retries.
+            Poll::Pending => return Poll::Pending,
+        }
+
+        if let Err(error) = Pin::new(&mut self.inner).start_send(Message::ping(&b"keepalive"[..])) {
+            return Poll::Ready(Err(websocket_error(error)));
+        }
+        self.ping_inflight = true;
+
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Ready(Ok(())) => {
+                self.ping_inflight = false;
+                self.reset_keepalive();
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(error)) => {
+                self.ping_inflight = false;
+                Poll::Ready(Err(websocket_error(error)))
+            }
+            // Ping is queued; do not reset the timer or start_send again.
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
@@ -170,6 +212,12 @@ async fn map_from_ws_message(
     };
     if message.is_close() {
         tracing::warn!("recv close message from websocket");
+        return None;
+    }
+    // tokio-websockets auto-queues a Pong for Ping, but still yields both
+    // control frames on the Stream. Drop them so keepalive does not tear
+    // down the tunnel as InvalidPacket.
+    if message.is_ping() || message.is_pong() {
         return None;
     }
     if !message.is_binary() {
@@ -538,6 +586,20 @@ pub mod tests {
     /// Records every frame the sink hands to the underlying WebSocket sink.
     struct RecordingWebSocketSink {
         sent: Vec<Message>,
+        /// When true, the first `poll_flush` after a `start_send` returns
+        /// `Pending` once (simulates backpressure on the wire).
+        defer_flush_once: bool,
+        has_unflushed: bool,
+    }
+
+    impl RecordingWebSocketSink {
+        fn new() -> Self {
+            Self {
+                sent: Vec::new(),
+                defer_flush_once: false,
+                has_unflushed: false,
+            }
+        }
     }
 
     impl Sink<Message> for RecordingWebSocketSink {
@@ -552,13 +614,19 @@ pub mod tests {
 
         fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
             self.sent.push(item);
+            self.has_unflushed = true;
             Ok(())
         }
 
         fn poll_flush(
-            self: Pin<&mut Self>,
+            mut self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
         ) -> Poll<Result<(), Self::Error>> {
+            if self.has_unflushed && self.defer_flush_once {
+                self.defer_flush_once = false;
+                return Poll::Pending;
+            }
+            self.has_unflushed = false;
             Poll::Ready(Ok(()))
         }
 
@@ -573,7 +641,7 @@ pub mod tests {
     #[tokio::test]
     async fn packet_sink_sends_keepalive_ping_only_when_due() {
         let mut sink = WebSocketPacketSink::with_keepalive(
-            RecordingWebSocketSink { sent: Vec::new() },
+            RecordingWebSocketSink::new(),
             Duration::from_millis(10),
         );
 
@@ -596,6 +664,53 @@ pub mod tests {
             .await
             .expect("flush right after ping");
         assert_eq!(sink.inner.sent.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn packet_sink_pending_flush_does_not_duplicate_ping() {
+        let mut sink = WebSocketPacketSink::with_keepalive(
+            RecordingWebSocketSink {
+                sent: Vec::new(),
+                defer_flush_once: true,
+                has_unflushed: false,
+            },
+            Duration::from_millis(10),
+        );
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Single poll: queues Ping, then sees Pending from inner flush.
+        {
+            let waker = futures::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(
+                Pin::new(&mut sink).poll_flush(&mut cx).is_pending(),
+                "first flush after due ping must be Pending"
+            );
+        }
+        assert_eq!(sink.inner.sent.len(), 1, "exactly one Ping queued");
+        assert!(sink.ping_inflight);
+
+        // Second poll: completes the inflight Ping without start_send again.
+        futures::future::poll_fn(|cx| Pin::new(&mut sink).poll_flush(cx))
+            .await
+            .expect("flush completes after Pending");
+        assert_eq!(sink.inner.sent.len(), 1, "no duplicate Ping");
+        assert!(!sink.ping_inflight);
+    }
+
+    #[tokio::test]
+    async fn map_from_ws_message_ignores_ping_and_pong() {
+        assert!(
+            map_from_ws_message(Ok(Message::ping(&b"keepalive"[..])))
+                .await
+                .is_none()
+        );
+        assert!(
+            map_from_ws_message(Ok(Message::pong(&b"keepalive"[..])))
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
