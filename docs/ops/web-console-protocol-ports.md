@@ -1,7 +1,7 @@
 # Web 控制台前后端 / API 协议与端口：现状与收敛建议
 
 Status: Ops
-最近审阅：2026-12-23
+最近审阅：2026-12-28
 范围：`easytier-web` 控制台（前端 + REST API）、config server、节点接入端口；不含节点间数据面细节（仅列相关默认端口）。
 
 ## 1. 结论摘要
@@ -24,9 +24,9 @@ Status: Ops
 | 传输协议 | **TCP 上的 HTTP/1.1**（axum），无 UDP | 同左 | 浏览器侧由 nginx 提供 HTTPS（HTTP/2 可选） |
 | 前端静态资源 | `embed` 构建时与 API 共用端口 | 与 API 共用 `22021` | 不存在独立前端端口 |
 | 独立前端端口 | `--web-server-port` / `-l`（`ET_WEB_SERVER_PORT`），默认不启用 | 未启用 | 仅当显式指定且与 API 端口不同时才会另起监听 |
-| 前端 API 地址 | `/api_meta.js` 注入 `--api-host`（`ET_API_HOST`）；未配置则前端用 `location.origin` | 现网 `api_meta.js` 为 `https://et.scmec.vip/`（说明启动时传了 `--api-host`） | `et.scmec.us.ci` 依赖 CF Worker 重写该文件与 HTML；同源部署应去掉该参数 |
+| 前端 API 地址 | `/api_meta.js` 注入 `--api-host`（`ET_API_HOST`）；未配置则前端用 `location.origin` | 现网 `api_meta.js` 为 `https://et.scmec.vip/`（说明启动时传了 `--api-host`） | 同源部署应去掉该参数（`et.scmec.us.ci` CF 反代已于 2026-12-28 下线） |
 | API 路由 | `/api/v1/*`（如 `/api/v1/auth/login`、`/api/v1/devices`、`/api/v1/summary` 等） | 同左 | 前端资源：`/`、`/assets/*`、`/api_meta.js` |
-| 会话 Cookie | `HttpOnly`、`SameSite=Lax`，`Secure` 由环境开关控制 | 经 HTTPS 访问 | 跨站（`us.ci` 页面调 `vip` API）时 Cookie 不会携带，会登录失败 |
+| 会话 Cookie | `HttpOnly`、`SameSite=Lax`，`Secure` 由环境开关控制 | 经 HTTPS 访问 | 跨站（如 `us.ci` 页面调 `vip` API）时 Cookie 不会携带，会登录失败；`et.scmec.us.ci` 反代已下线，现为 `et.scmec.vip` 同源访问 |
 | 本地前端开发 | Vite 默认 `5173`，`/api` 与 `/api_meta.js` 代理到 `http://localhost:22020`（`API_BASE_URL` 可覆盖） | — | 仅开发用 |
 
 ### 2.2 config server（节点接入配置下发）
@@ -46,7 +46,7 @@ Status: Ops
 | 入口 | 端口 / 协议 | 后端目标 | 备注 |
 |---|---|---|---|
 | `https://et.scmec.vip` | 443/TCP，TLS（`*.scmec.vip` 通配符），HTTP/2 | nginx → `http://127.0.0.1:22021` | 80 只做 301 与 `/.well-known`；已定义 `$connection_upgrade` |
-| `https://et.scmec.us.ci` | 443/TCP，Cloudflare 橙云 | CF Worker `et-proxy` → 源站 443（回源 Host/SNI = `et.scmec.vip`） | Worker 重写 `/api_meta.js` 与 HTML 中的 `https://et.scmec.vip`；HTTP 301→HTTPS |
+| ~~`https://et.scmec.us.ci`~~ | 已下线（2026-12-28） | — | 原为 CF 橙云 + Worker `et-proxy` → 源站 443；Worker、路由、DNS CNAME、HTTP→HTTPS 重定向规则均已删除，域名不解析（NXDOMAIN） |
 | `cs.scmec.us.ci` | 22020/TCP+UDP，灰云 A 记录 | 直连源站 `43.154.13.211` | 仅换域名，不经 CF、不隐藏源站 |
 | `et.scmec.vip:22021` | TCP（公网可达） | `easytier-web` API | **绕过 nginx/CF 的暴露面，需收紧** |
 | `et.scmec.vip:22020` | UDP（`tcp` 监听已随协议移除） | config server | 节点直连，不经 nginx/CF |
@@ -64,7 +64,7 @@ Status: Ops
 
 1. **22021 对公网暴露**：实测 `http://et.scmec.vip:22021/` 直接返回 200，可绕过 nginx/CF 的 TLS、WAF、限流与审计；应立即改为只监听 `127.0.0.1` 或由防火墙阻断。
 2. **端口/协议认知易混**：旧文档可能仍写 `11211`；代码默认 API 已是 **`22020`**，现网过渡口是 **`22021`**；需在运维文档中固定口径。
-3. **`--api-host` 注入绝对地址**：导致多域名访问必须依赖 Worker 重写，且 `us.ci` 调 `vip` API 属跨站，会话 Cookie 不生效。
+3. **`--api-host` 注入绝对地址**：导致多域名访问必须依赖 Worker 重写，且 `us.ci` 调 `vip` API 属跨站，会话 Cookie 不生效（`et.scmec.us.ci` 反代已于 2026-12-28 下线，此问题随同源部署消除）。
 4. **config server 仍有裸 UDP 22020 兜底**：企业网络常封非标端口和 UDP；`ws/wss` 走 443 更标准、更易穿防火墙，但客户端对 `ws/wss` 没有自动降级，需保留 UDP 兜底或后续补降级逻辑（裸 `tcp` 监听已移除，不再作为兜底）。
 5. **缺少 L7 治理**：`/api/` 未单独限流/禁缓存；`/api_meta.js` 若被缓存会导致 API 地址变更后客户端指向旧地址。
 
@@ -149,7 +149,7 @@ server {
 }
 ```
 
-说明：`X-Forwarded-For` 仅在来源是受信代理（loopback/私网，见 `TRUSTED_PROXIES`）时被 config server 采信，用于会话展示与 GeoIP；`proxy_buffering off` 与长 `proxy_read_timeout` 是 WS 隧道长连接所需。Cloudflare 橙云回源同样透传 `/__et_ws/*` 与 `Upgrade`。
+说明：`X-Forwarded-For` 仅在来源是受信代理（loopback/私网，见 `TRUSTED_PROXIES`）时被 config server 采信，用于会话展示与 GeoIP；`proxy_buffering off` 与长 `proxy_read_timeout` 是 WS 隧道长连接所需。（若未来再次接入 Cloudflare 橙云回源，同样需透传 `/__et_ws/*` 与 `Upgrade`。）
 
 ## 5. 改造清单
 
@@ -175,13 +175,13 @@ server {
 - `location /assets/`：`expires 1y; Cache-Control: public, immutable`。
 - `/api_meta.js`：`Cache-Control: no-store`。
 - 确认生产会话 Cookie 为 `Secure; HttpOnly; SameSite=Lax`。
-- `et.scmec.us.ci` 的 Worker 重写可在去掉 `--api-host` 后简化为纯透传（保留也无害）。
+- `et.scmec.us.ci` 的 CF 反代已于 2026-12-28 下线，无需再维护 Worker 重写；去掉 `--api-host` 后仅需 `et.scmec.vip` 同源访问。
 
 ### P2（config server 收敛到 443，形态 B 已实现）
 
 1. 源站启动参数改为 `-p api-ws`（推荐，仅单端口）；需要 UDP 兜底时用 `-p udp,api-ws`。不要同时再传 `ws`（独立的 22020 TCP 监听已不需要）。`-p api-ws` 时 `-c/--config-server-port` 不再绑定任何 socket。
 2. nginx **无需新增 location**：现有 `location /` 把 `/`、`/api/v1/*`、`/__et_ws/*` 一并反代到 `127.0.0.1:22020`，且已透传 `Upgrade`/`Connection`、关闭缓冲、读超时 86400s；只需确认 upstream 使用 `proxy_http_version 1.1`（现有配置已满足，WebSocket 不支持 h2c 上游）。
-3. 节点改为 `-w wss://et.scmec.vip/__et_ws/<token>`（经 CF 则用 `et.scmec.us.ci/__et_ws/<token>`；Worker 原样透传路径与 101）。
+3. 节点改为 `-w wss://et.scmec.vip/__et_ws/<token>`（`et.scmec.us.ci` 反代已下线，不再作为兼容入口）。
 4. 所有节点切换完成后，关闭 22020 公网；如使用 `-p api-ws`，22020/TCP 与 22020/UDP 都不再监听。
 5. 诊断页 `config_server_protocol` 会把 `api-ws` 归一化为 `ws` 与实际监听比对，`config_server_port` 检查期望 API 端口；`config_server_listening` 显示 `ws`。
 
@@ -197,7 +197,7 @@ server {
 - [ ] `ss -lntp` 显示 `easytier-web` 只监听 `127.0.0.1:22020`，无 `0.0.0.0:22020`
 - [ ] 公网 `22020` 不可达（仅 loopback / nginx 反代）；旧过渡口 `22021` 与旧默认 `11211` 未监听
 - [ ] `https://et.scmec.vip/` 返回控制台，`/api/v1/*` 正常，`/api_meta.js` 不含硬编码 `https://et.scmec.vip`
-- [ ] `https://et.scmec.us.ci/` 与 `et.scmec.vip` 行为一致，登录后接口正常（Cookie 正常）
+- [ ] ~~`https://et.scmec.us.ci/` 与 `et.scmec.vip` 行为一致~~（该反代已于 2026-12-28 下线，此条作废）
 - [ ] 响应头含 `Strict-Transport-Security`、`X-Content-Type-Options`、`Referrer-Policy`
 - [ ] （P2 后）`wss://.../__et_ws/<token>` 可接入，心跳稳定；默认 `-p api-ws` 时无独立 config UDP/TCP 监听；诊断页协议/端口检查通过
 
