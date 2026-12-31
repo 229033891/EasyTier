@@ -1472,7 +1472,26 @@ pub struct PeerManagerCore {
     /// Physical local IPv4 networks for L1 prune / L2 on-link checks.
     /// `None` = not yet collected (unknown); `Some(v)` = known (possibly empty).
     local_ipv4_networks: arc_swap::ArcSwap<Option<Vec<cidr::Ipv4Cidr>>>,
+    /// Direct-dial underlay candidates (iface/public IPs from GetIpList) that
+    /// must be `/32`-excluded **before** connect races a covering proxy CIDR.
+    /// Entries expire ([`PENDING_UNDERLAY_EXCLUDE_TTL`]); live tunnels keep
+    /// their underlay via `tunnel_underlay_ips`, so pending need not be forever.
+    pending_underlay_excludes: crate::foundation::expiring_set::ExpiringSet<IpAddr>,
+    /// Wakes the desktop underlay-exclude installer (independent of
+    /// [`Self::proxy_cidr_wake`] so permits are not stolen).
+    underlay_exclude_wake: Arc<tokio::sync::Notify>,
+    /// Signalled (permit-storing) after the desktop installer finishes a
+    /// reconcile triggered for pending dial candidates.
+    underlay_exclude_reconciled: Arc<tokio::sync::Notify>,
 }
+
+/// How long a dial-candidate underlay IP stays in the pending exclude set.
+///
+/// Long enough to cover DirectConnector backoff + a few task intervals; short
+/// enough that abandoned public candidates do not pin `/32` forever. Each
+/// fresh `GetIpList` dial refreshes the TTL. Once a tunnel is up,
+/// `collect_underlay_exclude_ips` keeps the address via tunnel info.
+const PENDING_UNDERLAY_EXCLUDE_TTL: Duration = Duration::from_secs(600);
 
 fn check_resolved_remote_addr_not_from_virtual_network(
     context: &ArcPeerContext,
@@ -1895,11 +1914,52 @@ impl PeerManagerCore {
             network_name,
             counters: self_tx_counters,
             local_ipv4_networks: arc_swap::ArcSwap::from_pointee(None),
+            pending_underlay_excludes: crate::foundation::expiring_set::ExpiringSet::default(),
+            underlay_exclude_wake: Arc::new(tokio::sync::Notify::new()),
+            underlay_exclude_reconciled: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
     pub fn my_peer_id(&self) -> PeerId {
         self.my_peer_id
+    }
+
+    /// Merge direct-connect dial candidates into the pending underlay-exclude
+    /// set (refreshing TTL) and wake the desktop installer.
+    pub fn note_pending_underlay_excludes(
+        &self,
+        ips: impl IntoIterator<Item = std::net::IpAddr>,
+    ) {
+        let mut any = false;
+        for ip in ips {
+            self.pending_underlay_excludes
+                .insert(ip, PENDING_UNDERLAY_EXCLUDE_TTL);
+            any = true;
+        }
+        if !any {
+            return;
+        }
+        // Always wake: even when keys were already present, a prior install
+        // may have failed / been gated — DirectConnector waits on reconcile.
+        self.underlay_exclude_wake.notify_one();
+    }
+
+    /// Alive dial-candidate underlay IPs (expired entries dropped).
+    pub fn pending_underlay_excludes(&self) -> BTreeSet<IpAddr> {
+        self.pending_underlay_excludes.alive_keys().into_iter().collect()
+    }
+
+    pub fn underlay_exclude_wake(&self) -> Arc<tokio::sync::Notify> {
+        self.underlay_exclude_wake.clone()
+    }
+
+    pub fn underlay_exclude_reconciled(&self) -> Arc<tokio::sync::Notify> {
+        self.underlay_exclude_reconciled.clone()
+    }
+
+    /// Desktop installer calls this after a pending-candidate reconcile.
+    pub fn notify_underlay_exclude_reconciled(&self) {
+        self.underlay_exclude_reconciled.notify_one();
     }
 
     /// Replace the local IPv4 networks used for proxy-CIDR prune (LAN L1).

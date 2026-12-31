@@ -206,7 +206,9 @@ changelog：行为变严，与 Current `traffic-steering.md` 对齐。
 - [x] fmt：`cargo fmt --all --check` 本机通过（2026-11-07 复核后）  
 - [ ] lockfile `metadata --locked` + clippy `easytier-core`（**本机 toolchain 无 cargo-clippy**，须 CI 或另机；**按请求跳过** `easytier` 打包路径）  
 - [ ] 现网验收：推送覆盖性 `/22` 后直连稳定（待用户机）  
+- [ ] 现网验收：2026-12-31 KWANG↔FNNAS 多址（`.105`/`.106`）——P0 双地址+拨号前候选后去掉手工 `/32` 仍稳定  
 - [ ] L2 拆除窗口端到端（条件消失后 exclude 拆净；单测覆盖谓词，系统拆除仍靠 tick）
+- [x] 2026-12-31 P0：`tunnel_underlay_ips` 双地址 + DirectConnector pending exclude + wake（单测过；待现网）
 
 ---
 

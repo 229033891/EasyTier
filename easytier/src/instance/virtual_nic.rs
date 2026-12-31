@@ -1822,7 +1822,8 @@ impl NicCtx {
                 }
                 IpAddr::V6(v6) => {
                     let Some(via) = ipv6_via.as_ref() else {
-                        tracing::warn!(
+                        // Common on IPv4-only desktops; do not warn every tick.
+                        tracing::debug!(
                             ?ip,
                             "skip underlay IPv6 exclude; no physical default route"
                         );
@@ -2004,9 +2005,36 @@ impl NicCtx {
             let mut retry = tokio::time::interval(Duration::from_secs(1));
             retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             retry.tick().await;
+            let underlay_exclude_wake = packet_plane.underlay_exclude_wake();
 
             loop {
                 tokio::select! {
+                    _ = underlay_exclude_wake.notified() => {
+                        // DirectConnector noted dial candidates — pin /32 before
+                        // connect races a covering proxy CIDR (LAN multi-home).
+                        let underlay_ips = packet_plane.underlay_exclude_ips().await;
+                        let needs_excludes = packet_plane
+                            .needs_underlay_excludes(&desired, &underlay_ips)
+                            || installed.iter().any(|c| c.network_length() == 0);
+                        let exclude_desired = if needs_excludes {
+                            underlay_ips
+                        } else {
+                            BTreeSet::new()
+                        };
+                        Self::reconcile_underlay_exclude_routes(
+                            &ifcfg,
+                            &ifname,
+                            &net_ns,
+                            &packet_plane,
+                            needs_excludes,
+                            &exclude_desired,
+                            &mut exclude_installed,
+                            &mut ipv4_physical_default,
+                            &mut ipv6_physical_default,
+                        )
+                        .await;
+                        packet_plane.notify_underlay_exclude_reconciled();
+                    }
                     event = event_receiver.recv() => {
                         let event = match event {
                             Ok(event) => event,

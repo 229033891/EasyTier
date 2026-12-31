@@ -50,6 +50,12 @@ where
         let now = Instant::now();
         self.entries.retain(|_, expires_at| *expires_at > now);
     }
+
+    /// Drop expired entries, then return a snapshot of still-live keys.
+    pub fn alive_keys(&self) -> Vec<K> {
+        self.cleanup();
+        self.entries.iter().map(|entry| entry.key().clone()).collect()
+    }
 }
 
 #[cfg(test)]
@@ -67,5 +73,15 @@ mod tests {
         assert!(set.contains(&2));
         set.cleanup();
         assert!(!set.entries.contains_key(&1));
+    }
+
+    #[test]
+    fn alive_keys_omits_expired() {
+        let set: ExpiringSet<u32> = ExpiringSet::default();
+        set.insert(1, Duration::ZERO);
+        set.insert(2, Duration::from_secs(3600));
+        let mut keys = set.alive_keys();
+        keys.sort_unstable();
+        assert_eq!(keys, vec![2]);
     }
 }

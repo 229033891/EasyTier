@@ -321,7 +321,8 @@ fn prune_with_local_networks(
                  residuals remain — use non-overlapping prefixes if unintended"
             );
         } else {
-            tracing::info!(
+            // Steady-state prune runs every collect; keep default logs quiet.
+            tracing::debug!(
                 before = ?before,
                 after = ?after,
                 holes = ?holes_s,

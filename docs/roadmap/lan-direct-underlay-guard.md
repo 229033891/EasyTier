@@ -3,8 +3,9 @@
 ## Status
 
 - Status: **Roadmap**（L0/L1/L2 **代码已落地；现网 `/22` 冒烟未做** → 发版口径写「待现网确认」，**勿**宣称事故已永久关闭。L4/L3 未做。施工绑定 [`open-bugs-wave1-impl.md`](./open-bugs-wave1-impl.md) §7）
-- 最近审阅：2026-11-07（接入点勘误 + Wave1 落地 + 发版口径）
+- 最近审阅：2026-12-31（P0/P1/P2 补强：双地址排除 + 拨号前候选 `/32`；**现网验收仍待**）
 - 背景：2026-11-04 现网事故——同局域网跨网段节点（192.168.11.124 ↔ 192.168.10.101）直连反复建拆，OSPF 稳定绕行中转节点。诊断结论见 §2。
+- 现场续记：[`../ops/field-log-oneway-lan-direct-2026-12-31.md`](../ops/field-log-oneway-lan-direct-2026-12-31.md)（同拓扑族：`192.168.11.x` ↔ `192.168.10.x`；L1 已剪 `/22` 仍留 `192.168.10.0/24`；H1 已证实；SHDX 抓包双向）
 - 相关 Roadmap：[`open-bugs-wave1-impl.md`](./open-bugs-wave1-impl.md)（Wave 1 施工）、[`default-route-and-underlay-excludes.md`](./default-route-and-underlay-excludes.md)（underlay 排除思想同源）、[`unified-routing-design.md`](./unified-routing-design.md)（路由所有权）、[`multi-link-bonding.md`](./multi-link-bonding.md)（Phase 3 `bind_device` 多样性）、[`connection-stability-todo.md`](./connection-stability-todo.md)、[`stability-abc-plan.md`](./stability-abc-plan.md)（liveness 稳定性总纲）、[`gui-connected-vs-reachable.md`](./gui-connected-vs-reachable.md)
 - 相关 Current：[`../current/peer-connections.md`](../current/peer-connections.md)、[`../current/traffic-steering.md`](../current/traffic-steering.md)、[`../current/underlay.md`](../current/underlay.md)、[`../current/data-plane.md`](../current/data-plane.md)
 - 索引：[`../README.md`](../README.md)
@@ -211,3 +212,19 @@ B.1 的真实缺口是「本地 IP → 接口名」：需要在 `direct/mod.rs:7
 - `/32` 排除路由的安装方：**已结论——客户端本地安装**（复用 `underlay_exclude`），不需要控制台下发 exclude 列表；路由所有权语义与 [`unified-routing-design.md`](./unified-routing-design.md) 对齐时只需确认「本地 /32 不参与 overlay 路由计算」。
 - 两端 LAN 同前缀：列入 known limitation，指引用户改用 mapped CIDR，不做自动仲裁。
 - peer_id 每次重启随机再生成（本次诊断确认）是否保留：GUI 历史对比、控制台审计均受影响，另立议题，与本问题解耦。
+
+## 12. 2026-12-31 补强（代码已落地，待现网验收）
+
+| 项 | 内容 | 状态 |
+|----|------|------|
+| P0a | `tunnel_underlay_ips`：`remote` + `resolved` **都**进排除集（修 `.105` dial / `.96` resolved 只钉一个的洞） | 代码 + 单测 |
+| P0b | DirectConnector：`GetIpList` 后 `note_pending_underlay_excludes`（**TTL 600s**，`ExpiringSet`）+ wake installer，等 reconcile（上限 500ms）再 dial | 代码 + 单测 |
+| P1 | 多址候选 / 双 URL 单测；本文与 Ops 现场文档勾选 | 文档 |
+| P2 | `proxy cidr pruned` 默认改 debug；无 IPv6 默认路由时 skip exclude 改 debug；FNNAS Docker 运维清单见 Ops §8 | 代码 + Ops |
+
+**现网验收（未过则勿写 Current）**：KWANG 去掉手工 `.105/32` 后，对 FNNAS（`.105`/`.106`）与 SHDX（`.96`）直连 ≥10 min 无周期性 `not round-tripping` / `pricing our edges`；`Find-NetRoute` 对两候选均走物理。
+
+## 13. Changelog
+
+- 2026-12-31：交叉引用 Ops 现场记录；H1 路由取证证实「L1 alone 不够」。
+- 2026-12-31：§12 P0/P1/P2 补强落地说明；**待 KWANG/FNNAS 现网验收**。

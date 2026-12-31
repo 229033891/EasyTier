@@ -22,10 +22,10 @@ pub async fn collect_underlay_exclude_ips(
 
     for snapshot in peer_manager.list_peer_snapshots().await {
         for conn in snapshot.conns {
-            if let Some(ip) = tunnel_underlay_ip(conn.tunnel.as_ref())
-                && should_exclude_ip(peer_manager, ip).await
-            {
-                ips.insert(ip);
+            for ip in tunnel_underlay_ips(conn.tunnel.as_ref()) {
+                if should_exclude_ip(peer_manager, ip).await {
+                    ips.insert(ip);
+                }
             }
         }
     }
@@ -49,10 +49,21 @@ pub async fn collect_underlay_exclude_ips(
     ips
 }
 
-fn tunnel_underlay_ip(tunnel: Option<&TunnelInfo>) -> Option<IpAddr> {
-    let tunnel = tunnel?;
-    parse_url_host_ip(tunnel.resolved_remote_addr.as_ref())
-        .or_else(|| parse_url_host_ip(tunnel.remote_addr.as_ref()))
+/// Both dialed `remote_addr` and socket `resolved_remote_addr` must be
+/// excluded when they differ (e.g. multi-homed peer or reply from another
+/// iface). Taking only one left the other covered by a proxy CIDR → TUN.
+pub(crate) fn tunnel_underlay_ips(tunnel: Option<&TunnelInfo>) -> BTreeSet<IpAddr> {
+    let mut out = BTreeSet::new();
+    let Some(tunnel) = tunnel else {
+        return out;
+    };
+    if let Some(ip) = parse_url_host_ip(tunnel.remote_addr.as_ref()) {
+        out.insert(ip);
+    }
+    if let Some(ip) = parse_url_host_ip(tunnel.resolved_remote_addr.as_ref()) {
+        out.insert(ip);
+    }
+    out
 }
 
 fn parse_url_host_ip(url: Option<&ProtoUrl>) -> Option<IpAddr> {
@@ -190,5 +201,57 @@ mod tests {
         ));
         // Unknown physical nets ⇒ conservative: nothing is filtered.
         assert!(!is_on_link_ipv4("192.168.10.101".parse().unwrap(), None));
+    }
+
+    fn proto_url(s: &str) -> ProtoUrl {
+        Url::parse(s).unwrap().into()
+    }
+
+    #[test]
+    fn tunnel_underlay_ips_keeps_both_remote_and_resolved_when_they_differ() {
+        let tunnel = TunnelInfo {
+            tunnel_type: "udp".into(),
+            local_addr: None,
+            remote_addr: Some(proto_url("udp://192.168.10.105:11010")),
+            resolved_remote_addr: Some(proto_url("udp://192.168.10.96:11010")),
+        };
+        let ips = tunnel_underlay_ips(Some(&tunnel));
+        assert_eq!(
+            ips,
+            BTreeSet::from([
+                IpAddr::V4("192.168.10.105".parse().unwrap()),
+                IpAddr::V4("192.168.10.96".parse().unwrap()),
+            ])
+        );
+    }
+
+    #[test]
+    fn tunnel_underlay_ips_dedups_identical_remote_and_resolved() {
+        let tunnel = TunnelInfo {
+            tunnel_type: "udp".into(),
+            local_addr: None,
+            remote_addr: Some(proto_url("udp://192.168.10.106:11010")),
+            resolved_remote_addr: Some(proto_url("udp://192.168.10.106:11010")),
+        };
+        let ips = tunnel_underlay_ips(Some(&tunnel));
+        assert_eq!(
+            ips,
+            BTreeSet::from([IpAddr::V4("192.168.10.106".parse().unwrap())])
+        );
+    }
+
+    #[test]
+    fn tunnel_underlay_ips_works_with_only_remote() {
+        let tunnel = TunnelInfo {
+            tunnel_type: "udp".into(),
+            local_addr: None,
+            remote_addr: Some(proto_url("udp://192.168.10.105:11010")),
+            resolved_remote_addr: None,
+        };
+        let ips = tunnel_underlay_ips(Some(&tunnel));
+        assert_eq!(
+            ips,
+            BTreeSet::from([IpAddr::V4("192.168.10.105".parse().unwrap())])
+        );
     }
 }

@@ -177,11 +177,22 @@ impl CorePacketPlane {
         if !self.proxy_cidr_monitor_available {
             return BTreeSet::new();
         }
+        let mut extra = BTreeSet::new();
         #[cfg(feature = "web-client")]
-        let extra = crate::management::config_server_underlay_ips().await;
-        #[cfg(not(feature = "web-client"))]
-        let extra = std::iter::empty::<IpAddr>();
+        {
+            extra.extend(crate::management::config_server_underlay_ips().await);
+        }
+        extra.extend(self.peer_manager.pending_underlay_excludes());
         collect_underlay_exclude_ips(self.peer_manager.as_ref(), extra).await
+    }
+
+    /// Wake handle for pending dial underlay `/32` installs (desktop installer).
+    pub fn underlay_exclude_wake(&self) -> Arc<tokio::sync::Notify> {
+        self.peer_manager.underlay_exclude_wake()
+    }
+
+    pub fn notify_underlay_exclude_reconciled(&self) {
+        self.peer_manager.notify_underlay_exclude_reconciled();
     }
 
     /// Inject physical local IPv4 networks for L1 proxy-CIDR prune / L2 on-link.

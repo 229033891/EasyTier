@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Weak},
     time::Duration,
@@ -65,6 +65,47 @@ const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const DIRECT_TASK_LOOP_INTERVAL_MS: u64 = 5000;
 const MAX_IPV6_HOLE_PUNCH_CONNECTOR_ADDRS: usize = 16;
 const MAX_UDP_HOLE_PUNCH_CONNECTOR_ADDRS: usize = 16;
+
+/// Underlay IPs DirectConnector may dial from a GetIpListResponse.
+///
+/// Includes interface + public v4/v6 and any **concrete** listener host (not
+/// unspecified). Used to pre-pin L2 `/32` excludes before connect.
+pub(crate) fn collect_dial_underlay_candidates(ip_list: &GetIpListResponse) -> BTreeSet<IpAddr> {
+    let mut out = BTreeSet::new();
+    for ip in ip_list
+        .interface_ipv4s
+        .iter()
+        .chain(ip_list.public_ipv4.iter())
+    {
+        let v4: Ipv4Addr = ip.addr.into();
+        if !v4.is_unspecified() {
+            out.insert(IpAddr::V4(v4));
+        }
+    }
+    for ip in ip_list
+        .interface_ipv6s
+        .iter()
+        .chain(ip_list.public_ipv6.iter())
+    {
+        let v6 = Ipv6Addr::from(*ip);
+        if !v6.is_unspecified() {
+            out.insert(IpAddr::V6(v6));
+        }
+    }
+    for listener in &ip_list.listeners {
+        let url = Url::from(listener.clone());
+        match url.host() {
+            Some(Host::Ipv4(v4)) if !v4.is_unspecified() => {
+                out.insert(IpAddr::V4(v4));
+            }
+            Some(Host::Ipv6(v6)) if !v6.is_unspecified() => {
+                out.insert(IpAddr::V6(v6));
+            }
+            _ => {}
+        }
+    }
+    out
+}
 
 #[async_trait]
 pub trait DirectConnectorHost: ManualConnectorHost {
@@ -410,6 +451,27 @@ where
             };
 
             tracing::info!(?ip_list, dst_peer_id, "got direct-connect IP list");
+            // Pin underlay `/32` for every dial candidate before connect races a
+            // covering proxy CIDR (e.g. FNNAS .105+.106 under 192.168.10.0/24→et).
+            let dial_candidates = collect_dial_underlay_candidates(&ip_list);
+            if !dial_candidates.is_empty() {
+                let reconciled = self.peer_manager.underlay_exclude_reconciled();
+                // Drop a stale permit from an earlier peer's reconcile.
+                let _ = tokio::time::timeout(Duration::ZERO, reconciled.notified()).await;
+                self.peer_manager
+                    .note_pending_underlay_excludes(dial_candidates.iter().copied());
+                // Wait for desktop installer (or cap wait so non-desktop /
+                // slow route-add cannot block direct connect forever).
+                tokio::select! {
+                    _ = reconciled.notified() => {}
+                    _ = crate::foundation::time::sleep(Duration::from_millis(500)) => {
+                        tracing::debug!(
+                            dst_peer_id,
+                            "underlay exclude reconcile wait timed out; dialing anyway"
+                        );
+                    }
+                }
+            }
             let live_before = self
                 .peer_manager
                 .get_peer_map()
@@ -1310,5 +1372,28 @@ mod tests {
         let set = ExpiringSet::default();
         set.insert(7u32, Duration::ZERO);
         assert!(!set.contains(&7));
+    }
+
+    #[test]
+    fn dial_candidates_include_multi_home_iface_ips() {
+        let ip_list = GetIpListResponse {
+            public_ipv4: Some(Ipv4Addr::new(116, 226, 122, 33).into()),
+            interface_ipv4s: vec![
+                Ipv4Addr::new(192, 168, 10, 105).into(),
+                Ipv4Addr::new(192, 168, 10, 106).into(),
+            ],
+            public_ipv6: None,
+            interface_ipv6s: vec![],
+            listeners: vec![
+                Url::parse("udp://0.0.0.0:11010").unwrap().into(),
+                Url::parse("tcp://192.168.10.105:11010").unwrap().into(),
+            ],
+        };
+        let ips = collect_dial_underlay_candidates(&ip_list);
+        assert!(ips.contains(&IpAddr::V4(Ipv4Addr::new(192, 168, 10, 105))));
+        assert!(ips.contains(&IpAddr::V4(Ipv4Addr::new(192, 168, 10, 106))));
+        assert!(ips.contains(&IpAddr::V4(Ipv4Addr::new(116, 226, 122, 33))));
+        // Unspecified listener host must not become a candidate.
+        assert!(!ips.contains(&IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
     }
 }

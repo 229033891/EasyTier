@@ -118,6 +118,7 @@ crate 内设计稿（非本索引）：`easytier/docs/`（凭据计划已标 Arc
 | [ci-failure-log.md](./ops/ci-failure-log.md) | **CI/ET Test 失败追加日志** + 提交前自检（clippy / trait 导入等） |
 | [et-kernel-forward-check.md](./ops/et-kernel-forward-check.md) | **隧道节点巡检手册**：内核转发 vs relay 中转 vs 本机访问的三分口径；一键脚本（转发计数 / rp_filter / 设备与队列健康 / offload / 数据面线程）；`IpForwDatagrams` 与 `InReceives` 自洽校验；netns 加压法；改名后防火墙残留与 MTU 一致性；**SMB Multichannel 绕过隧道**与 robocopy 预分配两个测量陷阱 |
 | [openwrt-node-runbook.md](./ops/openwrt-node-runbook.md) | **OpenWrt/ImmortalWrt 节点上线必检**：流量卸载（`flow_offloading`）必须关闭，否则子网代理丢 chunked 响应尾包（页面卡 10~15s，A/B 实测）；同网段对端被钉 `via 网关` 主机路由的已知遗留与规避 |
+| [field-log-oneway-lan-direct-2026-12-31.md](./ops/field-log-oneway-lan-direct-2026-12-31.md) | **现场日志 2026-12-31**：LAN 直连单向死链（`rx_delta=0`）+ OSPF 剔边 + Center 超时；L1 剪枝后仍留 `192.168.10.0/24` 嫌疑；最短排查清单与假设表（根因待验收） |
 | [doc-update-after-task.md](./ops/doc-update-after-task.md) | **任务收尾文档决策表**（Current 严门槛 + 按类型最少更新集） |
 
 ## Archive — 历史记录
