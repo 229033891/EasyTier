@@ -2041,6 +2041,51 @@ async fn replayed_sack_cannot_rekey_pending_session_after_first_success() {
 }
 
 #[tokio::test]
+async fn sack_from_different_ip_is_rejected_without_hole_punch() {
+    let expected_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
+    let foreign_addr = SocketAddr::from(([127, 0, 0, 2], 12002));
+    let conn_id = 0x1122_3344;
+    let magic = 0x0102_0304_0506_0708;
+    let sessions = DashMap::new();
+    let pending_connects = DashMap::new();
+    let session_key = Arc::new(StdMutex::new(None));
+    let rings = create_udp_session_rings();
+    let entry = udp_session_registry_entry(&rings);
+    let (control_tx, mut control_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
+    let (sack_tx, sack_rx) = watch::channel(None);
+    pending_connects.insert(
+        conn_id,
+        PendingUdpSessionConnect {
+            expected_addr,
+            magic,
+            session_key: session_key.clone(),
+            entry,
+            control: control_tx,
+            sack: sack_tx,
+        },
+    );
+
+    assert!(dispatch_sack_packet(
+        &sessions,
+        &pending_connects,
+        foreign_addr,
+        conn_id,
+        &new_sack_packet(conn_id, magic),
+    ));
+
+    assert!(sessions.is_empty());
+    assert!(pending_connects.contains_key(&conn_id));
+    assert_eq!(*session_key.lock().unwrap(), None);
+    assert_eq!(*sack_rx.borrow(), None);
+    match control_rx.try_recv() {
+        Ok(UdpConnectControl::InvalidPacket(reason)) => {
+            assert!(reason.contains("unexpected ip"), "{reason}");
+        }
+        other => panic!("expected InvalidPacket, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn stale_sack_after_pending_removal_does_not_register_session() {
     let expected_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
     let actual_addr = SocketAddr::from(([127, 0, 0, 1], 12002));

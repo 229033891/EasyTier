@@ -3,7 +3,7 @@
 ## Status
 
 - Status: **Roadmap**（L0/L1/L2 **代码已落地；现网 `/22` 冒烟未做** → 发版口径写「待现网确认」，**勿**宣称事故已永久关闭。L4/L3 未做。施工绑定 [`open-bugs-wave1-impl.md`](./open-bugs-wave1-impl.md) §7）
-- 最近审阅：2026-12-31（P0/P1/P2 补强：双地址排除 + 拨号前候选 `/32`；**现网验收仍待**）
+- 最近审阅：2027-01-01（P0/P1/P2 + SACK 跨主机守卫 / 关连去重 / 打洞 ERROR 降噪；**现网验收仍待**）
 - 背景：2026-11-04 现网事故——同局域网跨网段节点（192.168.11.124 ↔ 192.168.10.101）直连反复建拆，OSPF 稳定绕行中转节点。诊断结论见 §2。
 - 现场续记：[`../ops/field-log-oneway-lan-direct-2026-12-31.md`](../ops/field-log-oneway-lan-direct-2026-12-31.md)（同拓扑族：`192.168.11.x` ↔ `192.168.10.x`；L1 已剪 `/22` 仍留 `192.168.10.0/24`；H1 已证实；SHDX 抓包双向）
 - 相关 Roadmap：[`open-bugs-wave1-impl.md`](./open-bugs-wave1-impl.md)（Wave 1 施工）、[`default-route-and-underlay-excludes.md`](./default-route-and-underlay-excludes.md)（underlay 排除思想同源）、[`unified-routing-design.md`](./unified-routing-design.md)（路由所有权）、[`multi-link-bonding.md`](./multi-link-bonding.md)（Phase 3 `bind_device` 多样性）、[`connection-stability-todo.md`](./connection-stability-todo.md)、[`stability-abc-plan.md`](./stability-abc-plan.md)（liveness 稳定性总纲）、[`gui-connected-vs-reachable.md`](./gui-connected-vs-reachable.md)
@@ -221,10 +221,14 @@ B.1 的真实缺口是「本地 IP → 接口名」：需要在 `direct/mod.rs:7
 | P0b | DirectConnector：`GetIpList` 后 `note_pending_underlay_excludes`（**TTL 600s**，`ExpiringSet`）+ wake installer，等 reconcile（上限 500ms）再 dial | 代码 + 单测 |
 | P1 | 多址候选 / 双 URL 单测；本文与 Ops 现场文档勾选 | 文档 |
 | P2 | `proxy cidr pruned` 默认改 debug；无 IPv6 默认路由时 skip exclude 改 debug；FNNAS Docker 运维清单见 Ops §8 | 代码 + Ops |
+| P0c | UDP SACK：**始终**拒绝跨主机 IP 重绑（同 IP 换端口仍允许；防 `remote=.105`/`resolved=.96`） | 代码 + 单测 |
+| P0d | `close_peer_conn` 只 `notify_close`；关连 WARN 仅在实际 remove | 代码 |
+| P2b | TCP hole-punch 预期超时去掉 `instrument(err)` ERROR | 代码 |
 
 **现网验收（未过则勿写 Current）**：KWANG 去掉手工 `.105/32` 后，对 FNNAS（`.105`/`.106`）与 SHDX（`.96`）直连 ≥10 min 无周期性 `not round-tripping` / `pricing our edges`；`Find-NetRoute` 对两候选均走物理。
 
 ## 13. Changelog
 
+- 2027-01-01：§12 增 P0c/P0d/P2b（SACK IP 守卫、关连去重、打洞 ERROR 降噪）。
 - 2026-12-31：交叉引用 Ops 现场记录；H1 路由取证证实「L1 alone 不够」。
 - 2026-12-31：§12 P0/P1/P2 补强落地说明；**待 KWANG/FNNAS 现网验收**。

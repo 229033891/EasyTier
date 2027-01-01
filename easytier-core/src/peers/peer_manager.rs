@@ -1926,10 +1926,7 @@ impl PeerManagerCore {
 
     /// Merge direct-connect dial candidates into the pending underlay-exclude
     /// set (refreshing TTL) and wake the desktop installer.
-    pub fn note_pending_underlay_excludes(
-        &self,
-        ips: impl IntoIterator<Item = std::net::IpAddr>,
-    ) {
+    pub fn note_pending_underlay_excludes(&self, ips: impl IntoIterator<Item = std::net::IpAddr>) {
         let mut any = false;
         for ip in ips {
             self.pending_underlay_excludes
@@ -1946,7 +1943,10 @@ impl PeerManagerCore {
 
     /// Alive dial-candidate underlay IPs (expired entries dropped).
     pub fn pending_underlay_excludes(&self) -> BTreeSet<IpAddr> {
-        self.pending_underlay_excludes.alive_keys().into_iter().collect()
+        self.pending_underlay_excludes
+            .alive_keys()
+            .into_iter()
+            .collect()
     }
 
     pub fn underlay_exclude_wake(&self) -> Arc<tokio::sync::Notify> {

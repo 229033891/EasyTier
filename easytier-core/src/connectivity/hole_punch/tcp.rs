@@ -518,7 +518,9 @@ where
 {
     type Controller = BaseController;
 
-    #[tracing::instrument(skip(self), fields(a_mapped_addr = ?input.connector_mapped_addr), err)]
+    // No `err` on the instrument: connect-loop / STUN misses are expected NAT
+    // churn and already logged at warn; promoting them to ERROR floods ops logs.
+    #[tracing::instrument(skip(self), fields(a_mapped_addr = ?input.connector_mapped_addr))]
     async fn exchange_mapped_addr(
         &self,
         _controller: Self::Controller,
@@ -639,7 +641,9 @@ where
         Ok(())
     }
 
-    #[tracing::instrument(skip(self), fields(dst_peer_id), err)]
+    // No `err`: accept/connect timeouts are expected under NAT and already
+    // surface as warn / peer_task Timeout; instrument(err) made them ERROR.
+    #[tracing::instrument(skip(self), fields(dst_peer_id))]
     async fn do_punch_as_initiator(&self, dst_peer_id: PeerId) -> anyhow::Result<()> {
         let local_nat_type =
             NatType::try_from(self.stun.get_stun_info().tcp_nat_type).unwrap_or(NatType::Unknown);
@@ -731,17 +735,30 @@ where
             "tcp hole punch initiator listening"
         );
 
-        crate::foundation::time::timeout(
+        match crate::foundation::time::timeout(
             Duration::from_secs(10),
             accept_connections(listener, self.transport_sink.clone(), dst_peer_id),
         )
-        .await??;
-
-        tracing::info!(
-            dst_peer_id,
-            "tcp hole punch initiator accepted and added server tunnel"
-        );
-        Ok(())
+        .await
+        {
+            Ok(Ok(())) => {
+                tracing::info!(
+                    dst_peer_id,
+                    "tcp hole punch initiator accepted and added server tunnel"
+                );
+                Ok(())
+            }
+            Ok(Err(error)) => Err(error.into()),
+            Err(_) => {
+                tracing::warn!(
+                    dst_peer_id,
+                    local_port,
+                    ?remote_mapped_addr,
+                    "tcp hole punch initiator accept timed out"
+                );
+                Err(anyhow::anyhow!("tcp hole punch initiator accept timed out"))
+            }
+        }
     }
 
     async fn collect_peers_need_task(&self) -> Vec<PeerId> {

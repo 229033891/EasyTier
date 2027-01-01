@@ -102,11 +102,6 @@ impl Peer {
                                 break;
                             }
                             let ret = ret.unwrap();
-                            tracing::warn!(
-                                ?peer_node_id,
-                                ?ret,
-                                "notified that peer conn is closed",
-                            );
 
                             let removed_conn = {
                                 let _update_guard = default_conn_update_lock_copy.lock();
@@ -133,7 +128,14 @@ impl Peer {
                                 removed_conn
                             };
 
+                            // Warn only when we actually remove — duplicate close
+                            // events (list cleanup + Drop waiter) previously logged twice.
                             if let Some((_, conn)) = removed_conn {
+                                tracing::warn!(
+                                    ?peer_node_id,
+                                    ?ret,
+                                    "notified that peer conn is closed",
+                                );
                                 context_copy.issue_event(PeerEvent::PeerConnRemoved(
                                     conn.get_conn_info(),
                                 ));
@@ -588,11 +590,13 @@ impl Peer {
     }
 
     pub async fn close_peer_conn(&self, conn_id: &PeerConnId) -> Result<(), Error> {
-        let has_key = self.conns.contains_key(conn_id);
-        if !has_key {
+        // Route through the conn's close notifier so the waiter is the only
+        // sender on `close_event_sender`. Pushing the UUID here as well caused
+        // duplicate "peer conn is closed" events for the same conn.
+        let Some(conn) = self.conns.get(conn_id).map(|entry| entry.value().clone()) else {
             return Err(Error::NotFound);
-        }
-        self.close_event_sender.send(*conn_id).await.unwrap();
+        };
+        conn.get_close_notifier().notify_close();
         Ok(())
     }
 

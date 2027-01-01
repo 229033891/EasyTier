@@ -178,13 +178,26 @@ fn ws_error(error: impl std::fmt::Display) -> TunnelError {
     TunnelError::ProtocolError(format!("websocket error: {error}"))
 }
 
+fn is_expected_ws_disconnect(text: &str) -> bool {
+    text.contains("ResetWithoutClosingHandshake")
+        || text.contains("Connection reset without closing handshake")
+        || text.contains("Trying to work with closed connection")
+}
+
 async fn map_ws_message(
     message: Result<Message, axum::Error>,
 ) -> Option<Result<ZCPacket, TunnelError>> {
     let message = match message {
         Ok(message) => message,
         Err(error) => {
-            tracing::error!(?error, "recv from websocket error");
+            // Clients often probe cleartext then TLS, or NAT/middleboxes reset
+            // without a close frame — expected churn, not a server defect.
+            let text = error.to_string();
+            if is_expected_ws_disconnect(&text) {
+                tracing::debug!(?error, "recv from websocket closed by remote");
+            } else {
+                tracing::error!(?error, "recv from websocket error");
+            }
             return Some(Err(ws_error(error)));
         }
     };
@@ -334,6 +347,17 @@ mod tests {
         db::Db,
         webhook::WebhookConfig,
     };
+
+    #[test]
+    fn expected_ws_disconnect_matches_reset_without_handshake() {
+        assert!(is_expected_ws_disconnect(
+            "Protocol(ResetWithoutClosingHandshake)"
+        ));
+        assert!(is_expected_ws_disconnect(
+            "Trying to work with closed connection"
+        ));
+        assert!(!is_expected_ws_disconnect("InvalidOpcode(0x7)"));
+    }
     use easytier::{
         common::MachineIdOptions, instance::factory::native_instance_manager,
         web_client::run_web_client,

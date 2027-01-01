@@ -45,8 +45,10 @@ use crate::db::{
 pub const DEFAULT_SAMPLE_INTERVAL_SECS: u64 = 60;
 /// 保留天数：7 天
 pub const DEFAULT_RETENTION_DAYS: i64 = 7;
-/// 清理任务的执行间隔（每 10 分钟扫一次）
-const CLEANUP_INTERVAL: Duration = Duration::from_secs(600);
+/// 清理任务的执行间隔（每天扫一次）。
+/// 采样仍按 `sample_interval`；清理只删「超过 retention」的旧行，每天一次即可，
+/// 原先每 10 分钟扫会把 INFO 刷成噪声，且对查询正确性无收益。
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(86_400);
 /// 单台设备一次采集的超时（串行时代 20s 会让离线设备堵住整轮）
 const COLLECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// 并行采集下限：小规模车队也至少这么多台同时采集

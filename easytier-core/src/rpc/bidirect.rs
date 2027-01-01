@@ -173,7 +173,11 @@ impl BidirectRpcManager {
                     },
                     _ = flush_tick.tick() => {
                         if let Err(e) = inner_tx.flush().await {
-                            tracing::error!(error = ?e, "flush to peer failed");
+                            if is_expected_remote_close(&e) {
+                                tracing::debug!(error = ?e, "flush to peer closed by remote");
+                            } else {
+                                tracing::error!(error = ?e, "flush to peer failed");
+                            }
                             e_clone.lock().unwrap().replace(Error::from(e));
                             r_clone.store(false, Ordering::Relaxed);
                             break;
@@ -319,6 +323,13 @@ fn is_expected_remote_close(error: &TunnelError) -> bool {
                 | std::io::ErrorKind::NotConnected
         ),
         TunnelError::Shutdown => true,
+        // WebSocket peers (config-server / console) often reset without a close
+        // handshake, or we flush after the peer already dropped — same churn.
+        TunnelError::ProtocolError(msg) => {
+            msg.contains("ResetWithoutClosingHandshake")
+                || msg.contains("Connection reset without closing handshake")
+                || msg.contains("Trying to work with closed connection")
+        }
         _ => false,
     }
 }
@@ -339,6 +350,13 @@ mod tests {
             assert!(is_expected_remote_close(&TunnelError::IOError(kind.into())));
         }
         assert!(is_expected_remote_close(&TunnelError::Shutdown));
+        assert!(is_expected_remote_close(&TunnelError::ProtocolError(
+            "websocket error: WebSocket protocol error: Connection reset without closing handshake"
+                .into()
+        )));
+        assert!(is_expected_remote_close(&TunnelError::ProtocolError(
+            "websocket error: Trying to work with closed connection".into()
+        )));
     }
 
     #[test]
@@ -350,5 +368,8 @@ mod tests {
             "body too long".to_string()
         )));
         assert!(!is_expected_remote_close(&TunnelError::BufferFull));
+        assert!(!is_expected_remote_close(&TunnelError::ProtocolError(
+            "websocket error: unexpected opcode".into()
+        )));
     }
 }

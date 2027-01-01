@@ -912,14 +912,37 @@ pub(super) fn dispatch_sack_packet(
     }
 
     let magic = u64::from_le_bytes(payload[..8].try_into().unwrap());
+    // Admit only same-IP SACK (port may remap). Cross-host SACK used to bind
+    // Direct dials to the wrong peer (`remote=.105` / `resolved=.96`). Hole
+    // punch for this mux path also matches on `expected_addr` first, then
+    // typically remaps port on that same IP — so an IP allow-flag is unnecessary
+    // and raced with HolePunch packet ordering.
     let Some((_, pending)) = pending_connects.remove_if(&conn_id, |_, pending| {
-        pending.magic == magic && (*pending.session_key.lock().unwrap()).is_none()
+        pending.magic == magic
+            && (*pending.session_key.lock().unwrap()).is_none()
+            && recv_addr.ip() == pending.expected_addr.ip()
     }) else {
-        if let Some(pending) = pending_connects
-            .get(&conn_id)
-            .map(|entry| entry.value().control.clone())
-        {
-            let _ = pending.try_send(UdpConnectControl::InvalidPacket(
+        if let Some(pending) = pending_connects.get(&conn_id) {
+            let pending = pending.value();
+            if pending.magic == magic
+                && (*pending.session_key.lock().unwrap()).is_none()
+                && recv_addr.ip() != pending.expected_addr.ip()
+            {
+                tracing::warn!(
+                    ?recv_addr,
+                    expected = ?pending.expected_addr,
+                    conn_id,
+                    "udp sack from unexpected peer ip rejected"
+                );
+                let _ = pending
+                    .control
+                    .try_send(UdpConnectControl::InvalidPacket(format!(
+                        "udp sack from unexpected ip {recv_addr} (expected {})",
+                        pending.expected_addr
+                    )));
+                return true;
+            }
+            let _ = pending.control.try_send(UdpConnectControl::InvalidPacket(
                 "udp sack magic not match".to_owned(),
             ));
             return true;

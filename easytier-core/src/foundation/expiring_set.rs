@@ -54,7 +54,10 @@ where
     /// Drop expired entries, then return a snapshot of still-live keys.
     pub fn alive_keys(&self) -> Vec<K> {
         self.cleanup();
-        self.entries.iter().map(|entry| entry.key().clone()).collect()
+        self.entries
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect()
     }
 }
 

@@ -1,7 +1,7 @@
 # 现场日志：LAN 直连单向死链 + Center 超时（2026-12-31）
 
 - Status: **Ops**（现场观察记录；**根因待验收，勿写入 Current 行为断言**）
-- 最近审阅：2026-12-31
+- 最近审阅：2027-01-01
 - 索引：[`../README.md`](../README.md)
 - 关联 Roadmap：[`../roadmap/lan-direct-underlay-guard.md`](../roadmap/lan-direct-underlay-guard.md)（同网段直连 / L1 剪枝 + L2 `/32` 钉扎）、[`../roadmap/underlay-exclude-onlink-filter.md`](../roadmap/underlay-exclude-onlink-filter.md)
 - 关联 Current：[`../current/underlay.md`](../current/underlay.md)、[`../current/peer-connections.md`](../current/peer-connections.md)、[`../current/high-concurrency-tunnel-stall-2026-11.md`](../current/high-concurrency-tunnel-stall-2026-11.md)（同类日志签名对照；本次**不是**高并发满载场景）
@@ -295,6 +295,7 @@ Center Timeout：先确认 center 主机/端口可达；KWANG 路由表对 cente
 
 ## 6. Changelog
 
+- 2027-01-01：代码补强——UDP SACK **拒绝跨主机 IP 重绑**（无 hole-punch 观察时）；`close_peer_conn` 只走 `notify_close`（去重关连 WARN）；TCP hole-punch 预期超时不再经 `instrument(err)` 升 ERROR。现网仍待验收。
 - 2026-12-31：根据现网片段建档；分级日志 + 最短排查清单 + 假设表；关联 LAN 直连加固 Roadmap。
 - 2026-12-31：KWANG 路由取证 → H1 证实、H2 部分证实（`.105` 无物理 `/32`，落入 `et` 上 `192.168.10.0/24`）。
 - 2026-12-31：SHDX tcpdump 双向 + 路由/防火墙正常；§0/§7 收口「可下 / 不可下」结论。
