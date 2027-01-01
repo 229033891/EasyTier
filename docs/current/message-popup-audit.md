@@ -4,7 +4,7 @@
 
 - Status: **Current**（审查 + 三批收敛已落地）
 - 日期：2026-10-18
-- 最近审阅：2026-10-18（第四批：顺带清理 —— 修复 `RemoteManagement.vue` 被写坏的 31 行注释、`showMainWindow()` 改 best-effort）
+- 最近审阅：2027-01-01（清除日志：避免 Select 重入 + 刷新失败叠在成功 toast 上）
 - 范围：**面向用户的弹出消息**（PrimeVue `toast.add`、`confirm.require`、原生 `confirm/alert`、`<Toast>`/`<ConfirmDialog>` 挂载）。不含表单类 `<Dialog>`（配置编辑、DNS/ACL 编辑等）本身
 - 覆盖端：`easytier-gui`（桌面 + 安卓）、`easytier-web/frontend-lib`（共享库，两端复用）、`easytier-web/frontend`（Web 控制台）、`easytier-web/config-generator`（Magisk/浏览器配置生成器）
 - 不在范围：消息**文案本身**的翻译质量（除 `t('error')` 这类键缺失缺陷）、后端日志、CLI 输出
@@ -227,3 +227,4 @@ onHide: () => resolve(false),   // X / Esc：Promise 忽略二次 resolve，和�
 | 2026-10-18 | 第三批（对第二批的自查修复）：① **真 bug**——Promise 化 confirm 缺 `onHide` 导致 X/Esc 后永久挂起（保存并重启静默失败、托盘退出无反应），两处补 `onHide`；② `UserList.loadUsers` 自带 catch（重试失败刷新文案）+ 复用死键 `web.users.load_failed`；③ `saveAndRunNewNetwork` 的选中项赋值移出刷新 `try`；④ 去重覆盖非对象 rejection（旧实现一次失败 3 条 toast，已用回归用例证实）；⑤ 共享尝试补 `settled`，晚到调用方不再静默；⑥ `RuntimeLogs` 判定统一；⑦ `pollStale` 条补配色、门控 key 约定与 `require` 替换语义写入注释；⑧ 单测 +2（205 passed） |
 | 2026-10-18 | 第四批（顺带清理，均由第三批 review 引出）：① `RemoteManagement.vue` 被 `c26fc7c9` 写坏的 **31 行注释**修复（29 行逐字恢复自完好版本、2 行重写）；② `showMainWindow()` 改 best-effort，避免托盘确认/退出路径因窗口 API 抛错而静默失效 |
 | 2026-10-18 | 第五批（复审收尾）：① `.network-stale` 对比度达标（文字 #b45309≈4.5:1）+ 选择器升权，修掉「web 控制台被 `.et-meta` 盖成灰字」这个实际存在的覆盖问题；② `reported` 闸门移到守卫之后，让 late-joiner 承诺与实现一致；③ `setSelectedInstanceId` 改回只补 `catch`，消除成功路径的 watcher 时序变化（review 建议的手工回归因此不再需要）；④ 死代码 `.catch()` 与重复 `inlineErrorVisible()` 清理；⑤ 更正 §3.2 关于 `DeviceManagement` 叠条的描述 |
+| 2027-01-01 | `LoggingSettingsDialog` 清除日志：Select `v-model` 赋值触发二次 `loadLoggingContent`，且刷新失败再叠 error toast；改为 suppress 重入 + 清除后静默刷新，结果只弹一条 |

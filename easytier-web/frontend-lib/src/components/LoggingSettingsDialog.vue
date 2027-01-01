@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useToast } from 'primevue'
 import Button from 'primevue/button'
@@ -30,6 +30,8 @@ const isSaving = ref(false)
 const isLoading = ref(false)
 const isClearing = ref(false)
 const isCopying = ref(false)
+/** Skip Select→reload while we assign `selectedLogFile` from a load in flight. */
+const suppressFileReload = ref(false)
 
 /** Trailing lines copied by the footer "Copy Logs" action. */
 const RECENT_LOG_LINES = 100
@@ -63,7 +65,10 @@ function applyLoggerLevelResult(result: string | LoggerLevelState) {
   loggingLevelLive.value = result.live
 }
 
-async function loadLoggingContent(fileName?: string) {
+async function loadLoggingContent(
+  fileName?: string,
+  opts?: { silent?: boolean },
+) {
   if (!canShowLogContent.value || isLoading.value) {
     return
   }
@@ -79,7 +84,12 @@ async function loadLoggingContent(fileName?: string) {
       || files.find(file => file.active)?.fileName
       || files[0]?.fileName
       || ''
+    // Assigning v-model would re-enter via Select `@update:model-value` and
+    // race a second load (and extra error toasts after clear). Keep suppress
+    // until this load finishes (`finally`).
+    suppressFileReload.value = true
     selectedLogFile.value = preferred
+    await nextTick()
     // Files stay UTC on disk; localize leading …Z stamps for the viewer only.
     const raw = preferred ? await props.api.readLogFile!(preferred) : ''
     loggingContent.value = localizeLogTimestamps(raw)
@@ -87,16 +97,26 @@ async function loadLoggingContent(fileName?: string) {
   catch (e) {
     loggingContent.value = ''
     console.error('Failed to load logs', e)
-    toast.add({
-      severity: 'error',
-      summary: t('web.common.error'),
-      detail: t('logging_load_failed'),
-      life: TOAST_LIFE.severe,
-    })
+    if (!opts?.silent) {
+      toast.add({
+        severity: 'error',
+        summary: t('web.common.error'),
+        detail: t('logging_load_failed'),
+        life: TOAST_LIFE.severe,
+      })
+    }
   }
   finally {
+    suppressFileReload.value = false
     isLoading.value = false
   }
+}
+
+function onSelectedLogFileUpdate(value: string) {
+  if (suppressFileReload.value) {
+    return
+  }
+  void loadLoggingContent(value)
 }
 
 async function openDialogState() {
@@ -270,8 +290,13 @@ async function runClearLogs() {
     const result: ClearLogFilesResult = typeof raw === 'number'
       ? { cleared: raw, errors: [], dirs: [] }
       : raw
+    // Refresh the viewer quietly: clear already owns the user-facing toast.
+    // A failed/re-entrant reload used to stack "load failed" on top of success.
+    suppressFileReload.value = true
     selectedLogFile.value = ''
-    await loadLoggingContent()
+    await nextTick()
+    suppressFileReload.value = false
+    await loadLoggingContent(undefined, { silent: true })
     if (result.errors.length > 0) {
       const errorDetail = result.errors.join('; ')
       if (result.cleared > 0) {
@@ -315,6 +340,7 @@ async function runClearLogs() {
     })
   }
   finally {
+    suppressFileReload.value = false
     isClearing.value = false
   }
 }
@@ -397,7 +423,7 @@ async function runClearLogs() {
           <Select id="logging-file" v-model="selectedLogFile" :options="loggingFiles" option-label="label"
             option-value="value" class="logging-inline-control" :placeholder="t('logging_file')"
             :disabled="!loggingFiles.length"
-            @update:model-value="(value: string) => loadLoggingContent(value)" />
+            @update:model-value="onSelectedLogFileUpdate" />
         </div>
         <Textarea
           :model-value="loggingContent || (loggingFiles.length ? '' : t('logging_empty'))"
