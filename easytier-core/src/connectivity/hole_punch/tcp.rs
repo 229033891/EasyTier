@@ -748,7 +748,7 @@ where
                 );
                 Ok(())
             }
-            Ok(Err(error)) => Err(error.into()),
+            Ok(Err(error)) => Err(error),
             Err(_) => {
                 tracing::warn!(
                     dst_peer_id,

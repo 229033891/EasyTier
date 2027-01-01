@@ -81,6 +81,7 @@ Agent / 人工均适用：**未完成 §1 不要提交**。
 - [ ] **SQL 时间窗必须带显式上界**：查询采样/历史表时，除下界 `sampled_at >= ?` 外还必须有上界 `sampled_at <= ?`。节点时钟超前时写入的行「来自未来」，没有上界它们会落进**每一次**查询的窗口，把曲线整体抬高（见 `docs/current/tunnel-ip-flow-fixes.md` F-2）；删上界时必须同步删掉对应的「未来行被忽略」回归测试。
 - [ ] **编 `easytier-web` 的路径**：OpenWrt `build-bins`、Linux/Windows `build-web-embed` 都会编 web；只改 core / 无头绿不够。GUI 打包不编 web，但改 frontend-lib 仍影响 GUI。
 - [ ] **本地 clippy 对齐 CI**：`-- -D warnings`，与 ET Test Check clippy 一致。
+- [ ] **`anyhow::Error` 勿再 `.into()`**：已是 `anyhow::Error` 时 `Err(error.into())` 会触发 `clippy::useless_conversion`（见 2027-01-01 ET Test）。
 - [ ] **Criterion bench group 名不要含 `/`**：Criterion 落盘会把 `/` 换成 `_`；`script/check_routing_bench.py` 按落盘路径读 `estimates.json`，group 用 `policy_route_empty` / `policy_route_{scale}`。
 - [ ] **routing 规模门禁比值用 1.50**：fixture 全是同前缀 `/24`，1K→10K 二分本身约 1.25–1.35×；CI 阈值勿再收紧到 1.20（会误杀）。线性扫描约 10×，1.50 仍挡得住。
 - [ ] **桌面专用 Tauri 权限勿进共用 capability**：`autostart:*` 等仅 desktop 依赖提供的权限，必须写在带 `platforms: [macOS, windows, linux]` 的 capability；写进 Android 也会加载的 `migrated.json` 会在 ET Android `tauri build` 报 `Permission … not found`。
@@ -133,6 +134,22 @@ Agent / 人工均适用：**未完成 §1 不要提交**。
 ---
 
 ## 5. 失败记录（新 → 旧）
+
+### 2027-01-01 — ET Test：tcp hole-punch `useless_conversion` + three_node faketcp 超时
+
+| 项 | 内容 |
+|----|------|
+| 仓库/分支 | `229033891/EasyTier` `dev` |
+| Run | https://github.com/229033891/EasyTier/actions/runs/53093711288 |
+| 失败 job | Check clippy / Test (three_node) |
+| 根因一类 | clippy / flaky-test |
+| 状态 | clippy 已修复；faketcp 待复跑观察 |
+
+**摘要**：`do_punch_as_initiator` 把 `accept_connections` 的 `anyhow::Error` 再 `.into()`，触发 `clippy::useless_conversion`（`-D warnings`）。同跑 `faketcp_transport_end_to_end` 在 `init_three_node` 约 5.4s 路由等待超时（其余 three_node 几乎全绿），倾向 flaky。
+
+**防再犯**：改 `anyhow::Result` 传播时不要对已是 `anyhow::Error` 的值写 `.into()`；本地 `cargo clippy -p easytier-core -- -D warnings` 对齐 ET Test。
+
+**修复说明**：`Ok(Err(error)) => Err(error)`（去掉 `.into()`）。
 
 ### 2026-12-26 — 本地 Windows clippy 1.95：`service_manager` `redundant_closure_call`（存量）
 
